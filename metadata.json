@@ -1,0 +1,6 @@
+{
+  "name": "Base de Aspirantes Banco de Instructores",
+  "description": "Plataforma de OCR avanzado, verificación de autenticidad documental y extracción automática de certificados académicos y laborales desde archivos comprimidos, PDF e imágenes.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
