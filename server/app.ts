@@ -41,10 +41,7 @@ import {
 } from './localDocumentAnalyzer.ts';
 import { buildApplicantsWorkbookBuffer } from './excelExport.ts';
 
-function resolveReaderMode(raw?: unknown): ReaderMode {
-  if (raw === 'gemini' || raw === 'hybrid' || raw === 'local_free') {
-    return raw;
-  }
+function resolveReaderMode(_raw?: unknown): ReaderMode {
   return 'local_free';
 }
 
@@ -156,6 +153,8 @@ function detectMimeType(fileName: string, providedMime?: string): string | null 
   if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg';
   if (ext === '.webp') return 'image/webp';
   if (ext === '.gif') return 'image/gif';
+  if (ext === '.bmp') return 'image/bmp';
+  if (ext === '.tif' || ext === '.tiff') return 'image/tiff';
   if (ext === '.heic') return 'image/heic';
   if (ext === '.heif') return 'image/heif';
   if (
@@ -166,11 +165,62 @@ function detectMimeType(fileName: string, providedMime?: string): string | null 
       'image/jpeg',
       'image/webp',
       'image/gif',
+      'image/bmp',
+      'image/tiff',
       'image/heic',
       'image/heif',
     ].includes(providedMime)
   ) {
     return providedMime;
+  }
+  return null;
+}
+
+function sniffMimeFromBuffer(buf: Buffer): { mimeType: string; isZip?: boolean } | null {
+  if (!buf || buf.length < 4) return null;
+  if (buf[0] === 0x50 && buf[1] === 0x4b && (buf[2] === 0x03 || buf[2] === 0x05)) {
+    return { mimeType: 'application/zip', isZip: true };
+  }
+  const headStr = buf.subarray(0, Math.min(buf.length, 1024)).toString('latin1');
+  if (headStr.includes('%PDF-')) {
+    return { mimeType: 'application/pdf' };
+  }
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47
+  ) {
+    return { mimeType: 'image/png' };
+  }
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { mimeType: 'image/jpeg' };
+  }
+  if (headStr.startsWith('GIF87a') || headStr.startsWith('GIF89a')) {
+    return { mimeType: 'image/gif' };
+  }
+  if (
+    buf.length >= 12 &&
+    headStr.slice(0, 4) === 'RIFF' &&
+    headStr.slice(8, 12) === 'WEBP'
+  ) {
+    return { mimeType: 'image/webp' };
+  }
+  if (buf[0] === 0x42 && buf[1] === 0x4d) {
+    return { mimeType: 'image/bmp' };
+  }
+  if (
+    (buf[0] === 0x49 && buf[1] === 0x49 && buf[2] === 0x2a && buf[3] === 0x00) ||
+    (buf[0] === 0x4d && buf[1] === 0x4d && buf[2] === 0x00 && buf[3] === 0x2a)
+  ) {
+    return { mimeType: 'image/tiff' };
+  }
+  if (buf.length >= 12 && headStr.slice(4, 8) === 'ftyp') {
+    const brand = headStr.slice(8, 12);
+    if (['heic', 'heix', 'hevc', 'mif1'].includes(brand)) {
+      return { mimeType: 'image/heic' };
+    }
   }
   return null;
 }
@@ -241,19 +291,6 @@ async function extractZipRecursive(
       continue;
     }
 
-    const mimeType = detectMimeType(entry.name);
-    if (!mimeType) {
-      skippedItems.push({
-        fileName: baseName,
-        zipSource: zipLabel,
-        rutaInterna: entry.name,
-        sizeBytes: 0,
-        motivo: 'formato_no_compatible',
-        detalleError: `Extensión no compatible (${ext || 'sin extensión'}). Solo se leen PDF, PNG, JPG, JPEG, WEBP, GIF, HEIC.`,
-      });
-      continue;
-    }
-
     const fileBuffer = await entry.async('nodebuffer');
     if (fileBuffer.length === 0) {
       skippedItems.push({
@@ -263,6 +300,49 @@ async function extractZipRecursive(
         sizeBytes: 0,
         motivo: 'archivo_vacio_o_danado',
         detalleError: 'El archivo tiene 0 bytes (vacío o dañado).',
+      });
+      continue;
+    }
+
+    let mimeType = detectMimeType(entry.name);
+    if (!mimeType) {
+      const sniffed = sniffMimeFromBuffer(fileBuffer);
+      if (sniffed?.isZip) {
+        try {
+          await extractZipRecursive(
+            fileBuffer,
+            zipLabel,
+            batchDir,
+            stagedList,
+            skippedItems,
+            depth + 1
+          );
+        } catch (zipErr: unknown) {
+          skippedItems.push({
+            fileName: baseName,
+            zipSource: zipLabel,
+            rutaInterna: entry.name,
+            sizeBytes: fileBuffer.length,
+            motivo: 'archivo_vacio_o_danado',
+            detalleError:
+              zipErr instanceof Error
+                ? `ZIP interno dañado o cifrado: ${zipErr.message}`
+                : 'Archivo ZIP interno dañado o ilegible.',
+          });
+        }
+        continue;
+      }
+      mimeType = sniffed?.mimeType ?? null;
+    }
+
+    if (!mimeType) {
+      skippedItems.push({
+        fileName: baseName,
+        zipSource: zipLabel,
+        rutaInterna: entry.name,
+        sizeBytes: fileBuffer.length,
+        motivo: 'formato_no_compatible',
+        detalleError: `Formato no compatible (${ext || 'sin extensión'}). Solo se leen PDF, PNG, JPG, JPEG, WEBP, GIF, BMP, TIFF o HEIC.`,
       });
       continue;
     }
@@ -749,7 +829,11 @@ export function createApiApp(): express.Express {
         const meta = metaList[idx] || {};
         const zipSource = meta.zipSource || 'Carga directa';
         const rutaInterna = meta.rutaInterna || file.originalname;
-        const mimeType = detectMimeType(file.originalname, file.mimetype);
+        const detectedMime =
+          detectMimeType(file.originalname, file.mimetype) ||
+          sniffMimeFromBuffer(file.buffer)?.mimeType ||
+          null;
+        const mimeType = detectedMime === 'application/zip' ? null : detectedMime;
 
         if (!mimeType) {
           const errText = 'Formato no soportado. Usa PDF, PNG, JPG, JPEG o WEBP.';
@@ -944,7 +1028,11 @@ export function createApiApp(): express.Express {
         res.status(400).json({ error: 'No se recibió ningún archivo.' });
         return;
       }
-      const mimeType = detectMimeType(file.originalname, file.mimetype);
+      const detectedMime =
+        detectMimeType(file.originalname, file.mimetype) ||
+        sniffMimeFromBuffer(file.buffer)?.mimeType ||
+        null;
+      const mimeType = detectedMime === 'application/zip' ? null : detectedMime;
       if (!mimeType) {
         res.status(400).json({
           error: 'Formato no soportado. Sube archivos PDF, PNG, JPG, JPEG, WEBP o ZIP.',
@@ -972,6 +1060,55 @@ export function createApiApp(): express.Express {
       }
       const message = error instanceof Error ? error.message : 'Error al analizar el archivo.';
       res.status(500).json({ error: message });
+    }
+  });
+
+  // Save a locally analyzed document record (+ optional source file) into persistent DB
+  app.post('/api/documents/save', upload.single('file'), (req, res) => {
+    try {
+      let rawRecord: unknown = req.body?.record ?? req.body;
+      if (typeof rawRecord === 'string') {
+        rawRecord = JSON.parse(rawRecord);
+      }
+      if (!rawRecord || typeof rawRecord !== 'object') {
+        res.status(400).json({ error: 'Registro documental inválido.' });
+        return;
+      }
+      const record = rawRecord as DocumentRecord;
+      if (!record.archivoOrigen || !record.categoria) {
+        res.status(400).json({ error: 'Faltan campos obligatorios del documento.' });
+        return;
+      }
+      const saved = saveDocumentRecord(
+        {
+          ...record,
+          id: record.id || crypto.randomUUID(),
+          fechaProcesamiento: record.fechaProcesamiento || new Date().toISOString(),
+        },
+        req.file?.buffer
+      );
+      res.json({ document: saved });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'No se pudo guardar el documento.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/failed-documents/save', (req, res) => {
+    try {
+      const body = req.body as
+        | { items?: Array<Omit<FailedDocumentRecord, 'id' | 'fechaIntento'>> }
+        | Omit<FailedDocumentRecord, 'id' | 'fechaIntento'>;
+      const list = Array.isArray((body as { items?: unknown }).items)
+        ? (body as { items: Array<Omit<FailedDocumentRecord, 'id' | 'fechaIntento'>> }).items
+        : [body as Omit<FailedDocumentRecord, 'id' | 'fechaIntento'>];
+      const saved = list
+        .filter((it) => it && it.archivoOrigen && it.motivo)
+        .map((it) => saveFailedDocumentRecord(it));
+      res.json({ failedDocuments: saved });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'No se pudieron registrar los archivos omitidos.';
+      res.status(500).json({ error: msg });
     }
   });
 

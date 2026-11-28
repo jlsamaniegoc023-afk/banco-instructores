@@ -1,0 +1,228 @@
+import * as XLSX from 'xlsx';
+import type {
+  ApplicantProfile,
+  DocumentRecord,
+  FailedDocumentRecord,
+  ProfileMatchStatus,
+  RequirementsProfile,
+} from '../types/documents';
+import {
+  categorizeApplicantDocuments,
+  classifyLaborExperience,
+  computeDurationYMD,
+  EDUCATION_LEVEL_LABEL,
+  extractCourseHoursNumber,
+  formatDisplayDate,
+  getCourseTypeLabel,
+  isCompetencyStandardDocument,
+  sumDurationsYMD,
+} from './dossierClassification';
+
+const MATCH_LABELS: Record<ProfileMatchStatus, string> = {
+  cumple: 'CUMPLE PERFIL',
+  parcial: 'CUMPLE PARCIALMENTE',
+  no_cumple: 'NO CUMPLE',
+  sin_perfil: 'Por evaluar',
+};
+
+function makeUniqueSheetName(rawName: string, usedLower: Set<string>, fallbackIndex: number): string {
+  const sanitized = (rawName || '')
+    .replace(/[\\/?*[\]:]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const base = sanitized || `Aspirante ${fallbackIndex}`;
+  let candidate = base.slice(0, 31).trim();
+  if (!usedLower.has(candidate.toLowerCase())) {
+    usedLower.add(candidate.toLowerCase());
+    return candidate;
+  }
+  let suffixNum = 2;
+  while (suffixNum < 1000) {
+    const suffix = ` (${suffixNum})`;
+    candidate = `${base.slice(0, Math.max(1, 31 - suffix.length)).trim()}${suffix}`;
+    if (!usedLower.has(candidate.toLowerCase())) {
+      usedLower.add(candidate.toLowerCase());
+      return candidate;
+    }
+    suffixNum += 1;
+  }
+  const emergency = `Aspirante_${fallbackIndex}`.slice(0, 31);
+  usedLower.add(emergency.toLowerCase());
+  return emergency;
+}
+
+function triggerDownload(blob: Blob, fileName: string): void {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = fileName;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+export function downloadClientWorkbookXlsx(
+  applicants: ApplicantProfile[],
+  _documents: DocumentRecord[],
+  requirementsProfile: RequirementsProfile,
+  failedDocuments: FailedDocumentRecord[]
+): void {
+  const wb = XLSX.utils.book_new();
+  const usedNames = new Set<string>();
+
+  const summaryRows = applicants.map((a, idx) => ({
+    'No.': idx + 1,
+    Aspirante: a.nombreCompleto,
+    Identificacion: a.identificacion,
+    Profesion: a.profesionPrincipal,
+    'Nivel Academico Maximo': a.nivelAcademicoMaximo,
+    'Educacion Formal': a.documentosAcademicos,
+    'Experiencia Laboral': a.experienciaTotalEstimada,
+    'Evaluacion Perfil': MATCH_LABELS[a.evaluacionPerfil?.estado || 'sin_perfil'],
+    'Perfil Buscado': requirementsProfile.nombreCargo || 'Sin definir',
+    'Total Documentos': a.totalDocumentos,
+  }));
+
+  const summarySheet = XLSX.utils.json_to_sheet(
+    summaryRows.length > 0 ? summaryRows : [{ Mensaje: 'Sin aspirantes registrados' }]
+  );
+  usedNames.add('resumen general');
+  XLSX.utils.book_append_sheet(wb, summarySheet, 'Resumen General');
+
+  if (failedDocuments.length > 0) {
+    const failedRows = failedDocuments.map((f, idx) => ({
+      'No.': idx + 1,
+      Archivo: f.archivoOrigen,
+      Paquete: f.archivoContenedorZip,
+      Motivo: f.motivo,
+      Detalle: f.detalleError,
+    }));
+    const failedSheet = XLSX.utils.json_to_sheet(failedRows);
+    usedNames.add('no leidos');
+    XLSX.utils.book_append_sheet(wb, failedSheet, 'No Leídos');
+  }
+
+  applicants.forEach((applicant, idx) => {
+    const categorized = categorizeApplicantDocuments(applicant.documentos);
+    const formalEducationItems = categorized.educacion;
+    const competencyDocs = categorized.capacitaciones.filter((d) =>
+      isCompetencyStandardDocument(d)
+    );
+    const courseDocs = categorized.capacitaciones.filter(
+      (d) => !isCompetencyStandardDocument(d)
+    );
+    const laborDocs = categorized.laboral;
+    const otrosDocs = categorized.otros;
+
+    const docenteItems: DocumentRecord[] = [];
+    const senaItems: DocumentRecord[] = [];
+    const tecnicaItems: DocumentRecord[] = [];
+
+    for (const d of laborDocs) {
+      const cat = classifyLaborExperience(d);
+      if (cat === 'instruccion_sena') senaItems.push(d);
+      else if (cat === 'docente') docenteItems.push(d);
+      else tecnicaItems.push(d);
+    }
+
+    const totalCursosHrs = courseDocs.reduce<number>(
+      (acc, d) => acc + (extractCourseHoursNumber(d) ?? 0),
+      0
+    );
+    const docenteTotal = sumDurationsYMD(docenteItems.map(computeDurationYMD));
+    const senaTotal = sumDurationsYMD(senaItems.map(computeDurationYMD));
+    const tecnicaTotal = sumDurationsYMD(tecnicaItems.map(computeDurationYMD));
+
+    const maxRows = Math.max(
+      formalEducationItems.length,
+      courseDocs.length,
+      docenteItems.length,
+      senaItems.length,
+      tecnicaItems.length,
+      competencyDocs.length,
+      otrosDocs.length,
+      1
+    );
+
+    const sheetRows: Array<Record<string, string | number>> = [];
+    for (let r = 0; r < maxRows; r++) {
+      const ed = formalEducationItems[r];
+      const cu = courseDocs[r];
+      const doc = docenteItems[r];
+      const sena = senaItems[r];
+      const tec = tecnicaItems[r];
+      const comp = competencyDocs[r];
+      const otro = otrosDocs[r];
+
+      const docDur = doc ? computeDurationYMD(doc) : null;
+      const senaDur = sena ? computeDurationYMD(sena) : null;
+      const tecDur = tec ? computeDurationYMD(tec) : null;
+
+      sheetRows.push({
+        Aspirante: r === 0 ? applicant.nombreCompleto : '',
+        Cedula: r === 0 ? applicant.identificacion : '',
+        'Nivel Educacion': ed ? EDUCATION_LEVEL_LABEL[ed.level] || ed.level : '',
+        'Titulo Obtenido': ed ? ed.doc.tituloOCargo : '',
+        'Institucion Educativa': ed ? ed.doc.institucionOEmpresa : '',
+        'Fecha Grado': ed ? formatDisplayDate(ed.doc.fechaEmision) : '',
+        'Curso / Capacitacion': cu ? cu.tituloOCargo : '',
+        'Tipo Curso': cu ? getCourseTypeLabel(cu) : '',
+        'Institucion Curso': cu ? cu.institucionOEmpresa : '',
+        'Horas Curso': cu ? extractCourseHoursNumber(cu) || cu.duracionTexto || '' : '',
+        'Docencia - Entidad': doc ? doc.institucionOEmpresa : '',
+        'Docencia - Cargo': doc ? doc.tituloOCargo : '',
+        'Docencia - Duracion': docDur ? docDur.formatted : '',
+        'SENA - Cargo': sena ? sena.tituloOCargo : '',
+        'SENA - Duracion': senaDur ? senaDur.formatted : '',
+        'Tecnica - Empresa': tec ? tec.institucionOEmpresa : '',
+        'Tecnica - Cargo': tec ? tec.tituloOCargo : '',
+        'Tecnica - Duracion': tecDur ? tecDur.formatted : '',
+        'Normas Competencia': comp ? comp.tituloOCargo : '',
+        'Otros Soportes': otro ? `${otro.tituloOCargo} (${otro.archivoOrigen})` : '',
+      });
+    }
+
+    sheetRows.push({
+      Aspirante: 'TOTALES',
+      Cedula: applicant.identificacion,
+      'Nivel Educacion': `${formalEducationItems.length} títulos`,
+      'Curso / Capacitacion': `${courseDocs.length} cursos`,
+      'Horas Curso': totalCursosHrs > 0 ? `${totalCursosHrs} hrs` : '',
+      'Docencia - Duracion': docenteTotal.formatted,
+      'SENA - Duracion': senaTotal.formatted,
+      'Tecnica - Duracion': tecnicaTotal.formatted,
+      'Normas Competencia': `${competencyDocs.length} normas`,
+      'Otros Soportes': `${otrosDocs.length} soportes`,
+    });
+
+    const sheetName = makeUniqueSheetName(applicant.nombreCompleto, usedNames, idx + 1);
+    const ws = XLSX.utils.json_to_sheet(sheetRows);
+    XLSX.utils.book_append_sheet(wb, ws, sheetName);
+  });
+
+  const arrayBuffer = XLSX.write(wb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer;
+  const blob = new Blob([arrayBuffer], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  });
+  triggerDownload(blob, 'Revision_Aspirantes_Banco_Instructores.xlsx');
+}
+
+export function downloadClientCsv(applicants: ApplicantProfile[]): void {
+  const rows = applicants.map((a) => ({
+    Nombre: a.nombreCompleto,
+    Identificacion: a.identificacion,
+    Profesion: a.profesionPrincipal,
+    NivelAcademico: a.nivelAcademicoMaximo,
+    UltimaEmpresa: a.ultimaEmpresa,
+    UltimoCargo: a.ultimoCargo,
+    Experiencia: a.experienciaTotalEstimada,
+    DocsAcademicos: a.documentosAcademicos,
+    DocsLaborales: a.documentosLaborales,
+    TotalDocumentos: a.totalDocumentos,
+  }));
+  const ws = XLSX.utils.json_to_sheet(rows.length ? rows : [{ Mensaje: 'Sin registros' }]);
+  const csv = '\uFEFF' + XLSX.utils.sheet_to_csv(ws);
+  const blob = new Blob([csv], { type: 'text/csv; charset=utf-8' });
+  triggerDownload(blob, 'Aspirantes_Banco_Instructores.csv');
+}

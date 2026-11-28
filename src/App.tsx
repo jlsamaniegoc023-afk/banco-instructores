@@ -34,6 +34,16 @@ import {
   findDuplicateDocumentIndex,
   resolveApplicantIdForNewDocument,
 } from './utils/applicantConsolidation';
+import { analyzeDocumentInBrowser, prewarmBrowserOcr } from './utils/browserDocumentAnalyzer';
+import { downloadClientCsv, downloadClientWorkbookXlsx } from './utils/clientExport';
+import {
+  clearClientDb,
+  deleteClientDocumentBlob,
+  getClientDocumentBlob,
+  loadClientDbState,
+  saveClientDbState,
+  saveClientDocumentBlob,
+} from './utils/localStorageDb';
 
 type ActiveSection = 'upload' | 'applicants' | 'academic' | 'labor' | 'classified' | 'unreadable';
 type AppRuntime = 'node' | 'vercel';
@@ -47,10 +57,6 @@ interface DatabaseStats {
   otros: number;
   noLeidos: number;
 }
-
-const LS_DOCS_KEY = 'veridoc_docs_v1';
-const LS_FAILED_KEY = 'veridoc_failed_v1';
-const LS_PROFILE_KEY = 'veridoc_profile_v1';
 
 const SECTION_LABELS: Record<ActiveSection, string> = {
   upload: 'Carga y Análisis',
@@ -77,57 +83,15 @@ function computeStats(
   };
 }
 
-function loadLocalDocs(): DocumentRecord[] {
+async function safeFetchJson<T>(input: RequestInfo | URL, init?: RequestInit): Promise<T | null> {
   try {
-    const raw = localStorage.getItem(LS_DOCS_KEY);
-    return raw ? (JSON.parse(raw) as DocumentRecord[]) : [];
+    const res = await fetch(input, init);
+    if (!res.ok) return null;
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) return null;
+    return (await res.json()) as T;
   } catch {
-    return [];
-  }
-}
-
-function loadLocalFailed(): FailedDocumentRecord[] {
-  try {
-    const raw = localStorage.getItem(LS_FAILED_KEY);
-    return raw ? (JSON.parse(raw) as FailedDocumentRecord[]) : [];
-  } catch {
-    return [];
-  }
-}
-
-function loadLocalProfile(): RequirementsProfile {
-  try {
-    const raw = localStorage.getItem(LS_PROFILE_KEY);
-    return raw
-      ? { ...DEFAULT_REQUIREMENTS_PROFILE, ...(JSON.parse(raw) as RequirementsProfile) }
-      : DEFAULT_REQUIREMENTS_PROFILE;
-  } catch {
-    return DEFAULT_REQUIREMENTS_PROFILE;
-  }
-}
-
-function saveLocalDocs(docs: DocumentRecord[]): void {
-  try {
-    const stripped = docs.map(({ previewDataUrl: _ignored, ...rest }) => rest);
-    localStorage.setItem(LS_DOCS_KEY, JSON.stringify(stripped));
-  } catch {
-    // ignore storage quota overflow
-  }
-}
-
-function saveLocalFailed(failed: FailedDocumentRecord[]): void {
-  try {
-    localStorage.setItem(LS_FAILED_KEY, JSON.stringify(failed));
-  } catch {
-    // ignore
-  }
-}
-
-function saveLocalProfile(profile: RequirementsProfile): void {
-  try {
-    localStorage.setItem(LS_PROFILE_KEY, JSON.stringify(profile));
-  } catch {
-    // ignore
+    return null;
   }
 }
 
@@ -140,6 +104,8 @@ function detectClientMimeType(fileName: string, providedMime?: string): string |
   if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg';
   if (ext === '.webp') return 'image/webp';
   if (ext === '.gif') return 'image/gif';
+  if (ext === '.bmp') return 'image/bmp';
+  if (ext === '.tif' || ext === '.tiff') return 'image/tiff';
   if (ext === '.heic') return 'image/heic';
   if (ext === '.heif') return 'image/heif';
   if (
@@ -150,11 +116,66 @@ function detectClientMimeType(fileName: string, providedMime?: string): string |
       'image/jpeg',
       'image/webp',
       'image/gif',
+      'image/bmp',
+      'image/tiff',
       'image/heic',
       'image/heif',
     ].includes(providedMime)
   ) {
     return providedMime;
+  }
+  return null;
+}
+
+function sniffMimeFromHeader(bytes: Uint8Array): { mimeType: string; isZip?: boolean } | null {
+  if (!bytes || bytes.length < 4) return null;
+  if (bytes[0] === 0x50 && bytes[1] === 0x4b && (bytes[2] === 0x03 || bytes[2] === 0x05)) {
+    return { mimeType: 'application/zip', isZip: true };
+  }
+  let headStr = '';
+  const limit = Math.min(bytes.length, 1024);
+  for (let i = 0; i < limit; i++) {
+    headStr += String.fromCharCode(bytes[i]);
+  }
+  if (headStr.includes('%PDF-')) {
+    return { mimeType: 'application/pdf' };
+  }
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
+  ) {
+    return { mimeType: 'image/png' };
+  }
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return { mimeType: 'image/jpeg' };
+  }
+  if (headStr.startsWith('GIF87a') || headStr.startsWith('GIF89a')) {
+    return { mimeType: 'image/gif' };
+  }
+  if (
+    bytes.length >= 12 &&
+    headStr.slice(0, 4) === 'RIFF' &&
+    headStr.slice(8, 12) === 'WEBP'
+  ) {
+    return { mimeType: 'image/webp' };
+  }
+  if (bytes[0] === 0x42 && bytes[1] === 0x4d) {
+    return { mimeType: 'image/bmp' };
+  }
+  if (
+    (bytes[0] === 0x49 && bytes[1] === 0x49 && bytes[2] === 0x2a && bytes[3] === 0x00) ||
+    (bytes[0] === 0x4d && bytes[1] === 0x4d && bytes[2] === 0x00 && bytes[3] === 0x2a)
+  ) {
+    return { mimeType: 'image/tiff' };
+  }
+  if (bytes.length >= 12 && headStr.slice(4, 8) === 'ftyp') {
+    const brand = headStr.slice(8, 12);
+    if (['heic', 'heix', 'hevc', 'mif1'].includes(brand)) {
+      return { mimeType: 'image/heic' };
+    }
   }
   return null;
 }
@@ -225,19 +246,6 @@ async function extractZipInBrowserRecursive(
       continue;
     }
 
-    const mimeType = detectClientMimeType(baseName);
-    if (!mimeType) {
-      skipped.push({
-        archivoOrigen: baseName,
-        archivoContenedorZip: zipLabel,
-        rutaInterna: entry.name,
-        tamanoBytes: 0,
-        motivo: 'formato_no_compatible',
-        detalleError: `Extensión no compatible (${ext || 'sin extensión'}). Solo se leen PDF, PNG, JPG, JPEG, WEBP, GIF, HEIC.`,
-      });
-      continue;
-    }
-
     const blob = await entry.async('blob');
     if (blob.size === 0) {
       skipped.push({
@@ -247,6 +255,44 @@ async function extractZipInBrowserRecursive(
         tamanoBytes: 0,
         motivo: 'archivo_vacio_o_danado',
         detalleError: 'El archivo tiene 0 bytes (vacío o dañado).',
+      });
+      continue;
+    }
+
+    let mimeType = detectClientMimeType(baseName);
+    if (!mimeType) {
+      const headBuf = await blob.slice(0, 1024).arrayBuffer();
+      const sniffed = sniffMimeFromHeader(new Uint8Array(headBuf));
+      if (sniffed?.isZip) {
+        try {
+          const nestedBuf = await blob.arrayBuffer();
+          await extractZipInBrowserRecursive(nestedBuf, zipLabel, extracted, skipped, depth + 1);
+        } catch (err: unknown) {
+          skipped.push({
+            archivoOrigen: baseName,
+            archivoContenedorZip: zipLabel,
+            rutaInterna: entry.name,
+            tamanoBytes: blob.size,
+            motivo: 'archivo_vacio_o_danado',
+            detalleError:
+              err instanceof Error
+                ? `ZIP interno dañado o cifrado: ${err.message}`
+                : 'Archivo ZIP interno dañado o ilegible.',
+          });
+        }
+        continue;
+      }
+      mimeType = sniffed?.mimeType ?? null;
+    }
+
+    if (!mimeType) {
+      skipped.push({
+        archivoOrigen: baseName,
+        archivoContenedorZip: zipLabel,
+        rutaInterna: entry.name,
+        tamanoBytes: blob.size,
+        motivo: 'formato_no_compatible',
+        detalleError: `Formato no compatible (${ext || 'sin extensión'}). Solo se leen PDF, PNG, JPG, JPEG, WEBP, GIF, BMP, TIFF o HEIC.`,
       });
       continue;
     }
@@ -267,8 +313,7 @@ async function extractZipInBrowserRecursive(
 async function runWithConcurrency<T>(
   tasks: T[],
   concurrency: number,
-  worker: (task: T) => Promise<void>,
-  shouldStop?: () => boolean
+  worker: (task: T) => Promise<void>
 ): Promise<void> {
   if (tasks.length === 0) return;
   let nextIdx = 0;
@@ -277,7 +322,6 @@ async function runWithConcurrency<T>(
   await Promise.all(
     Array.from({ length: workerCount }, async () => {
       while (nextIdx < tasks.length) {
-        if (shouldStop && shouldStop()) return;
         const idx = nextIdx++;
         if (idx >= tasks.length) return;
         await worker(tasks[idx]);
@@ -315,17 +359,49 @@ export default function App() {
   const [inspectedApplicantId, setInspectedApplicantId] = useState<string | null>(null);
   const [inspectedDocId, setInspectedDocId] = useState<string | null>(null);
 
-  // In-memory preview object URLs for Vercel stateless sessions
   const sessionPreviewUrlsRef = useRef<Map<string, string>>(new Map());
   const localDocsRef = useRef<DocumentRecord[]>([]);
   const localFailedRef = useRef<FailedDocumentRecord[]>([]);
   const localProfileRef = useRef<RequirementsProfile>(DEFAULT_REQUIREMENTS_PROFILE);
+  const pendingSyncIdsRef = useRef<string[]>([]);
+  const queuedFilesRef = useRef<Map<string, ExtractedClientFile>>(new Map());
+  const runtimeRef = useRef<AppRuntime>('node');
+  const serverSessionReachableRef = useRef<boolean>(true);
+  const persistTimerRef = useRef<number | null>(null);
 
-  const applyVercelState = useCallback(
+  const flushClientDbPersist = useCallback(() => {
+    if (persistTimerRef.current !== null) {
+      window.clearTimeout(persistTimerRef.current);
+      persistTimerRef.current = null;
+    }
+    void saveClientDbState({
+      documents: localDocsRef.current,
+      failedDocuments: localFailedRef.current,
+      requirementsProfile: localProfileRef.current,
+      pendingSyncIds: pendingSyncIdsRef.current,
+    });
+  }, []);
+
+  const scheduleClientDbPersist = useCallback(() => {
+    if (persistTimerRef.current !== null) return;
+    persistTimerRef.current = window.setTimeout(() => {
+      persistTimerRef.current = null;
+      void saveClientDbState({
+        documents: localDocsRef.current,
+        failedDocuments: localFailedRef.current,
+        requirementsProfile: localProfileRef.current,
+        pendingSyncIds: pendingSyncIdsRef.current,
+      });
+    }, 1500);
+  }, []);
+
+  const applyClientState = useCallback(
     (
       nextDocs: DocumentRecord[],
       nextFailed: FailedDocumentRecord[],
-      nextProfile: RequirementsProfile
+      nextProfile: RequirementsProfile,
+      nextPendingSyncIds?: string[],
+      persistImmediately = true
     ) => {
       const deduped = deduplicateDocuments(nextDocs);
       const hydrated = deduped.map((d) => ({
@@ -335,10 +411,15 @@ export default function App() {
       localDocsRef.current = hydrated;
       localFailedRef.current = nextFailed;
       localProfileRef.current = nextProfile;
+      if (nextPendingSyncIds !== undefined) {
+        pendingSyncIdsRef.current = nextPendingSyncIds;
+      }
 
-      saveLocalDocs(hydrated);
-      saveLocalFailed(nextFailed);
-      saveLocalProfile(nextProfile);
+      if (persistImmediately) {
+        flushClientDbPersist();
+      } else {
+        scheduleClientDbPersist();
+      }
 
       const consolidated = consolidateApplicants(hydrated, nextProfile);
       setDocuments(hydrated);
@@ -347,406 +428,342 @@ export default function App() {
       setApplicants(consolidated);
       setStats(computeStats(consolidated, hydrated, nextFailed));
     },
+    [flushClientDbPersist, scheduleClientDbPersist]
+  );
+
+  const syncRecordToNodeBackend = useCallback(
+    async (record: DocumentRecord, file?: File): Promise<boolean> => {
+      if (runtimeRef.current !== 'node') return true;
+      if (!serverSessionReachableRef.current) return false;
+      try {
+        const { previewDataUrl: _ignored, ...cleanRecord } = record;
+        let res: Response;
+        if (file && file.size <= 3.5 * 1024 * 1024) {
+          const formData = new FormData();
+          formData.append('record', JSON.stringify(cleanRecord));
+          formData.append('file', file, file.name);
+          res = await fetch('/api/documents/save', {
+            method: 'POST',
+            body: formData,
+          });
+        } else {
+          res = await fetch('/api/documents/save', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ record: cleanRecord }),
+          });
+        }
+        const contentType = res.headers.get('content-type') || '';
+        if (res.status === 401 || res.status === 403 || contentType.includes('text/html')) {
+          serverSessionReachableRef.current = false;
+          return false;
+        }
+        return res.ok && contentType.includes('application/json');
+      } catch {
+        return false;
+      }
+    },
     []
   );
 
   const refreshDatabase = useCallback(async () => {
     try {
-      const res = await fetch('/api/database');
-      if (!res.ok) throw new Error('No se pudo cargar la base de datos.');
-      const data = (await res.json()) as {
+      serverSessionReachableRef.current = true;
+      const localSnapshot = await loadClientDbState();
+      const serverData = await safeFetchJson<{
         applicants: ApplicantProfile[];
         documents: DocumentRecord[];
         failedDocuments?: FailedDocumentRecord[];
         requirementsProfile?: RequirementsProfile;
         stats: DatabaseStats;
         runtime?: AppRuntime;
-      };
+      }>('/api/database');
 
-      if (data.runtime === 'vercel') {
-        setRuntime('vercel');
-        const docs = loadLocalDocs();
-        const failed = loadLocalFailed();
-        const profile = loadLocalProfile();
-        applyVercelState(docs, failed, profile);
+      if (!serverData || serverData.runtime === 'vercel') {
+        const detectedRuntime: AppRuntime = serverData?.runtime === 'vercel' ? 'vercel' : runtimeRef.current;
+        runtimeRef.current = detectedRuntime;
+        setRuntime(detectedRuntime);
+        applyClientState(
+          localSnapshot.documents,
+          localSnapshot.failedDocuments,
+          localSnapshot.requirementsProfile,
+          localSnapshot.pendingSyncIds
+        );
         return;
       }
 
+      runtimeRef.current = 'node';
       setRuntime('node');
-      setApplicants(data.applicants);
-      setDocuments(data.documents);
-      setFailedDocuments(data.failedDocuments ?? []);
-      if (data.requirementsProfile) {
-        setRequirementsProfile(data.requirementsProfile);
+
+      // Flush any locally analyzed docs that hadn't synced while proxy/network was offline
+      const pendingSet = new Set(localSnapshot.pendingSyncIds);
+      const stillPending: string[] = [];
+      if (pendingSet.size > 0) {
+        for (const doc of localSnapshot.documents) {
+          if (!pendingSet.has(doc.id)) continue;
+          const blob = await getClientDocumentBlob(doc.id);
+          const fileObj = blob ? new File([blob], doc.archivoOrigen, { type: doc.mimeType }) : undefined;
+          const ok = await syncRecordToNodeBackend(doc, fileObj);
+          if (!ok) stillPending.push(doc.id);
+        }
       }
-      setStats({
-        totalAspirantes: data.stats.totalAspirantes ?? 0,
-        totalDocumentos: data.stats.totalDocumentos ?? 0,
-        hojasDeVida: data.stats.hojasDeVida ?? 0,
-        academicos: data.stats.academicos ?? 0,
-        laborales: data.stats.laborales ?? 0,
-        otros: data.stats.otros ?? 0,
-        noLeidos: data.stats.noLeidos ?? (data.failedDocuments?.length ?? 0),
-      });
-    } catch (err: unknown) {
-      setGlobalError(
-        err instanceof Error ? err.message : 'Error al sincronizar la base de datos.'
-      );
+
+      // Merge server DB with any pending local docs so nothing is ever lost
+      const pendingDocs = localSnapshot.documents.filter((d) => stillPending.includes(d.id));
+      const mergedDocs = deduplicateDocuments([...serverData.documents, ...pendingDocs]);
+      const mergedProfile = serverData.requirementsProfile
+        ? { ...DEFAULT_REQUIREMENTS_PROFILE, ...serverData.requirementsProfile }
+        : localSnapshot.requirementsProfile;
+      const mergedFailed = serverData.failedDocuments ?? localSnapshot.failedDocuments;
+
+      applyClientState(mergedDocs, mergedFailed, mergedProfile, stillPending);
+    } catch {
+      // Never block UI if backend refresh fails; local IndexedDB holds full data
     } finally {
       setIsLoadingDb(false);
     }
-  }, [applyVercelState]);
+  }, [applyClientState, syncRecordToNodeBackend]);
 
   useEffect(() => {
-    refreshDatabase();
+    prewarmBrowserOcr();
+    void refreshDatabase();
   }, [refreshDatabase]);
 
-  const buildSmartChunks = <T extends { sizeBytes: number }>(
-    list: T[],
-    maxItems: number,
-    maxBytes: number
-  ): T[][] => {
-    const chunks: T[][] = [];
-    let current: T[] = [];
-    let currentBytes = 0;
+  // Lazily hydrate preview ObjectURL from IndexedDB when opening a locally analyzed document
+  useEffect(() => {
+    if (!inspectedDocId) return;
+    const doc = localDocsRef.current.find((d) => d.id === inspectedDocId);
+    if (!doc || doc.previewDataUrl || sessionPreviewUrlsRef.current.has(doc.id)) return;
 
-    for (const item of list) {
-      if (
-        current.length > 0 &&
-        (current.length >= maxItems || currentBytes + item.sizeBytes > maxBytes)
-      ) {
-        chunks.push(current);
-        current = [];
-        currentBytes = 0;
-      }
-      current.push(item);
-      currentBytes += item.sizeBytes;
-    }
-    if (current.length > 0) chunks.push(current);
-    return chunks;
-  };
-
-  const upsertFailedClientRecords = (records: ClientSkippedRecord[]) => {
-    if (records.length === 0) return;
-    const nextFailed = [...localFailedRef.current];
-    for (const rec of records) {
-      const entry: FailedDocumentRecord = {
-        ...rec,
-        id: crypto.randomUUID(),
-        fechaIntento: new Date().toISOString(),
-      };
-      const idx = nextFailed.findIndex(
-        (f) =>
-          f.archivoContenedorZip === entry.archivoContenedorZip &&
-          ((entry.rutaInterna && f.rutaInterna === entry.rutaInterna) ||
-            f.archivoOrigen === entry.archivoOrigen)
+    let cancelled = false;
+    void getClientDocumentBlob(doc.id).then((blob) => {
+      if (cancelled || !blob) return;
+      const url = URL.createObjectURL(blob);
+      sessionPreviewUrlsRef.current.set(doc.id, url);
+      setDocuments((prev) =>
+        prev.map((d) => (d.id === doc.id ? { ...d, previewDataUrl: url } : d))
       );
-      if (idx !== -1) nextFailed[idx] = entry;
-      else nextFailed.push(entry);
-    }
-    applyVercelState(localDocsRef.current, nextFailed, localProfileRef.current);
-  };
+      setApplicants((prev) =>
+        consolidateApplicants(
+          localDocsRef.current.map((d) => (d.id === doc.id ? { ...d, previewDataUrl: url } : d)),
+          localProfileRef.current
+        )
+      );
+      localDocsRef.current = localDocsRef.current.map((d) =>
+        d.id === doc.id ? { ...d, previewDataUrl: url } : d
+      );
+    });
 
-  const processBatchItems = async (
-    itemsToRun: Array<{ batchId: string; itemId: string; queueId: string; sizeBytes: number }>
-  ) => {
-    const byBatch = new Map<
-      string,
-      Array<{ batchId: string; itemId: string; queueId: string; sizeBytes: number }>
-    >();
-    for (const item of itemsToRun) {
-      const list = byBatch.get(item.batchId) ?? [];
-      list.push(item);
-      byBatch.set(item.batchId, list);
-    }
+    return () => {
+      cancelled = true;
+    };
+  }, [inspectedDocId]);
 
-    const allChunks: Array<
-      Array<{ batchId: string; itemId: string; queueId: string; sizeBytes: number }>
-    > = [];
-    for (const batchList of byBatch.values()) {
-      allChunks.push(...buildSmartChunks(batchList, 8, 12 * 1024 * 1024));
-    }
-
-    let abortedByQuota = false;
-
-    await runWithConcurrency(
-      allChunks,
-      4,
-      async (chunk) => {
-        if (abortedByQuota) return;
-        const chunkQueueIds = new Set(chunk.map((c) => c.queueId));
-        setQueue((prev) =>
-          prev.map((q) =>
-            chunkQueueIds.has(q.id) ? { ...q, status: 'analizando', errorMessage: undefined } : q
-          )
+  const upsertFailedRecords = useCallback(
+    (records: ClientSkippedRecord[]) => {
+      if (records.length === 0) return;
+      const nextFailed = [...localFailedRef.current];
+      const newEntries: FailedDocumentRecord[] = [];
+      for (const rec of records) {
+        const entry: FailedDocumentRecord = {
+          ...rec,
+          id: crypto.randomUUID(),
+          fechaIntento: new Date().toISOString(),
+        };
+        newEntries.push(entry);
+        const idx = nextFailed.findIndex(
+          (f) =>
+            f.archivoContenedorZip === entry.archivoContenedorZip &&
+            ((entry.rutaInterna && f.rutaInterna === entry.rutaInterna) ||
+              f.archivoOrigen === entry.archivoOrigen)
         );
+        if (idx !== -1) nextFailed[idx] = entry;
+        else nextFailed.push(entry);
+      }
+      applyClientState(localDocsRef.current, nextFailed, localProfileRef.current);
 
-        try {
-          const batchId = chunk[0].batchId;
-          const procRes = await fetch('/api/process-batch-chunk', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              batchId,
-              itemIds: chunk.map((c) => c.itemId),
-              readerMode: 'local_free',
-            }),
-          });
+      if (runtimeRef.current === 'node') {
+        void safeFetchJson('/api/failed-documents/save', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ items: records }),
+        });
+      }
+    },
+    [applyClientState]
+  );
 
-          const procData = await procRes.json();
-          const returnedDocs = (procData.documents || []) as Array<{
-            itemId: string;
-            document: DocumentRecord;
-          }>;
-          const docByItemId = new Map(returnedDocs.map((d) => [d.itemId, d.document]));
-          const itemErrors = (procData.errors || []) as Array<{
-            itemId: string;
-            error: string;
-          }>;
-          const errByItemId = new Map(itemErrors.map((e) => [e.itemId, e.error]));
+  const analyzeFilesLocallyInBrowser = useCallback(
+    async (itemsToProcess: ExtractedClientFile[]) => {
+      if (itemsToProcess.length === 0) return;
 
-          if (!procRes.ok) {
-            const errMsg = procData.error || 'Error al procesar lote documental.';
-            setQueue((prev) =>
-              prev.map((q) => {
-                if (!chunkQueueIds.has(q.id)) return q;
-                const matchedDoc = docByItemId.get(q.itemId || q.id);
-                if (matchedDoc) {
-                  return { ...q, status: 'completado', documentRecord: matchedDoc };
-                }
-                return { ...q, status: 'error', errorMessage: errMsg };
-              })
-            );
-
-            if (procRes.status === 429 || procRes.status === 403) {
-              abortedByQuota = true;
-              setGlobalError(errMsg);
-              setQueue((prev) =>
-                prev.map((q) =>
-                  q.status === 'en_cola'
-                    ? { ...q, status: 'error', errorMessage: 'Detenido por límite de cuota API.' }
-                    : q
-                )
-              );
-            }
-            await refreshDatabase();
-            return;
-          }
-
-          setQueue((prev) =>
-            prev.map((q) => {
-              if (!chunkQueueIds.has(q.id)) return q;
-              const matchedDoc = docByItemId.get(q.itemId || q.id);
-              if (matchedDoc) {
-                return { ...q, status: 'completado', documentRecord: matchedDoc };
-              }
-              const itemErr = errByItemId.get(q.itemId || q.id);
-              return {
-                ...q,
-                status: 'error',
-                errorMessage: itemErr || 'No se recibió resultado para este archivo.',
-              };
-            })
-          );
-
-          await refreshDatabase();
-        } catch (chunkErr: unknown) {
-          const msg =
-            chunkErr instanceof Error ? chunkErr.message : 'Error de red al procesar lote.';
+      try {
+        await runWithConcurrency(itemsToProcess, 2, async (item) => {
           setQueue((prev) =>
             prev.map((q) =>
-              chunkQueueIds.has(q.id) ? { ...q, status: 'error', errorMessage: msg } : q
+              q.id === item.tempId ? { ...q, status: 'analizando', errorMessage: undefined } : q
             )
           );
-        }
-      },
-      () => abortedByQuota
-    );
 
-    await refreshDatabase();
-  };
+          try {
+            const tryFreeServerFallback = async (): Promise<DocumentRecord | null> => {
+              if (!serverSessionReachableRef.current) return null;
+              const canTryServer =
+                runtimeRef.current === 'node' || item.file.size <= 3.8 * 1024 * 1024;
+              if (!canTryServer) return null;
+              try {
+                const formData = new FormData();
+                formData.append('file', item.file, item.fileName);
+                formData.append('readerMode', 'local_free');
+                const fallbackRes = await fetch('/api/analyze-file', {
+                  method: 'POST',
+                  body: formData,
+                });
+                const ct = fallbackRes.headers.get('content-type') || '';
+                if (
+                  fallbackRes.status === 401 ||
+                  fallbackRes.status === 403 ||
+                  ct.includes('text/html')
+                ) {
+                  serverSessionReachableRef.current = false;
+                  return null;
+                }
+                if (!fallbackRes.ok || !ct.includes('application/json')) {
+                  return null;
+                }
+                const fallbackJson = (await fallbackRes.json()) as { document?: DocumentRecord };
+                if (!fallbackJson.document) return null;
+                return {
+                  ...fallbackJson.document,
+                  archivoContenedorZip: item.zipSource || fallbackJson.document.archivoContenedorZip,
+                  rutaInterna: item.rutaInterna || fallbackJson.document.rutaInterna,
+                };
+              } catch {
+                return null;
+              }
+            };
 
-  const processDirectChunks = async (
-    itemsToProcess: ExtractedClientFile[],
-    maxItems: number,
-    maxBytes: number
-  ) => {
-    const chunks = buildSmartChunks(itemsToProcess, maxItems, maxBytes);
-    let aborted = false;
-
-    await runWithConcurrency(
-      chunks,
-      4,
-      async (chunk) => {
-        if (aborted) return;
-        const chunkIds = new Set(chunk.map((c) => c.tempId));
-        setQueue((prev) =>
-          prev.map((q) => (chunkIds.has(q.id) ? { ...q, status: 'analizando' } : q))
-        );
-
-        try {
-          const formData = new FormData();
-          const metaList = chunk.map((c) => ({
-            zipSource: c.zipSource,
-            rutaInterna: c.rutaInterna || c.fileName,
-          }));
-          for (const item of chunk) {
-            formData.append('files', item.file);
-          }
-          formData.append('meta', JSON.stringify(metaList));
-          formData.append('readerMode', 'local_free');
-
-          const res = await fetch('/api/analyze-files', {
-            method: 'POST',
-            body: formData,
-          });
-          const data = await res.json();
-
-          if (!res.ok) {
-            const errMsg =
-              res.status === 413
-                ? 'El archivo supera el límite de tamaño por solicitud de Vercel (4.5 MB).'
-                : data.error || 'Error analizando archivos.';
-
-            setQueue((prev) =>
-              prev.map((q) =>
-                chunkIds.has(q.id) ? { ...q, status: 'error', errorMessage: errMsg } : q
-              )
-            );
-
-            if (runtime === 'vercel') {
-              const reason: FailedDocumentReason =
-                res.status === 429 ? 'cuota_api' : 'error_ocr';
-              upsertFailedClientRecords(
-                chunk.map((c) => ({
-                  archivoOrigen: c.fileName,
-                  archivoContenedorZip: c.zipSource || 'Carga directa',
-                  rutaInterna: c.rutaInterna || c.fileName,
-                  tamanoBytes: c.sizeBytes,
-                  motivo: reason,
-                  detalleError: errMsg,
-                }))
-              );
+            let doc: DocumentRecord;
+            try {
+              doc = await analyzeDocumentInBrowser({
+                file: item.file,
+                fileName: item.fileName,
+                mimeType: item.mimeType,
+                zipSource: item.zipSource,
+                rutaInterna: item.rutaInterna,
+              });
+              const extractedChars = (doc.textoOcrExtraido || '').replace(
+                /[^a-zA-Z0-9áéíóúñÁÉÍÓÚÑ]/g,
+                ''
+              ).length;
+              const isWeakRead =
+                extractedChars < 35 ||
+                (doc.aspiranteNombre === 'No especificado' &&
+                  doc.institucionOEmpresa === 'No especificada');
+              if (isWeakRead) {
+                const serverDoc = await tryFreeServerFallback();
+                if (
+                  serverDoc &&
+                  (serverDoc.textoOcrExtraido || '').length > (doc.textoOcrExtraido || '').length
+                ) {
+                  doc = serverDoc;
+                }
+              }
+            } catch (browserErr) {
+              const serverDoc = await tryFreeServerFallback();
+              if (!serverDoc) {
+                throw browserErr;
+              }
+              doc = serverDoc;
             }
 
-            if (res.status === 429 || res.status === 403) {
-              aborted = true;
-              setGlobalError(errMsg);
-              setQueue((prev) =>
-                prev.map((q) =>
-                  q.status === 'en_cola'
-                    ? { ...q, status: 'error', errorMessage: 'Detenido por límite de cuota API.' }
-                    : q
-                )
-              );
-            }
-            if (runtime === 'node') await refreshDatabase();
-            return;
-          }
-
-          const docs = (data.documents || []) as DocumentRecord[];
-          const errors = (data.errors || []) as Array<{ fileName: string; error: string }>;
-
-          if (runtime === 'vercel') {
             const mergedDocs = [...localDocsRef.current];
             const nextFailed = [...localFailedRef.current];
 
-            for (const doc of docs) {
-              const resolvedId = resolveApplicantIdForNewDocument(mergedDocs, doc);
-              const srcItem = chunk.find(
-                (c) =>
-                  c.fileName === doc.archivoOrigen &&
-                  (!doc.archivoContenedorZip || c.zipSource === doc.archivoContenedorZip)
-              );
-              if (srcItem) {
-                const url = URL.createObjectURL(srcItem.file);
-                sessionPreviewUrlsRef.current.set(doc.id, url);
-                doc.previewDataUrl = url;
-              }
-              doc.applicantId = resolvedId;
-              const dupIdx = findDuplicateDocumentIndex(mergedDocs, doc);
-              if (dupIdx !== -1) {
-                const keptId = mergedDocs[dupIdx].id;
-                if (doc.previewDataUrl) {
-                  sessionPreviewUrlsRef.current.set(keptId, doc.previewDataUrl);
-                }
-                mergedDocs[dupIdx] = { ...doc, id: keptId };
-              } else {
-                mergedDocs.push(doc);
-              }
+            const resolvedApplicantId = resolveApplicantIdForNewDocument(mergedDocs, doc);
+            doc.applicantId = resolvedApplicantId;
 
-              // Clear prior failed entry for same file on success
-              const targetZip = doc.archivoContenedorZip || 'Carga directa';
-              for (let i = nextFailed.length - 1; i >= 0; i--) {
-                const f = nextFailed[i];
-                if (
-                  f.archivoContenedorZip === targetZip &&
-                  ((doc.rutaInterna && f.rutaInterna === doc.rutaInterna) ||
-                    f.archivoOrigen === doc.archivoOrigen)
-                ) {
-                  nextFailed.splice(i, 1);
-                }
+            const dupIdx = findDuplicateDocumentIndex(mergedDocs, doc);
+            const finalId = dupIdx !== -1 ? mergedDocs[dupIdx].id : doc.id;
+            doc.id = finalId;
+
+            // Keep memory light during 300+ file batches: store blob in IndexedDB and load ObjectURL lazily in InspectorDrawer
+            const oldUrl = sessionPreviewUrlsRef.current.get(finalId);
+            if (oldUrl) {
+              URL.revokeObjectURL(oldUrl);
+              sessionPreviewUrlsRef.current.delete(finalId);
+            }
+
+            if (dupIdx !== -1) {
+              mergedDocs[dupIdx] = doc;
+            } else {
+              mergedDocs.push(doc);
+            }
+
+            const targetZip = doc.archivoContenedorZip || 'Carga directa';
+            for (let i = nextFailed.length - 1; i >= 0; i--) {
+              const f = nextFailed[i];
+              if (
+                f.archivoContenedorZip === targetZip &&
+                ((doc.rutaInterna && f.rutaInterna === doc.rutaInterna) ||
+                  f.archivoOrigen === doc.archivoOrigen)
+              ) {
+                nextFailed.splice(i, 1);
               }
             }
 
-            for (const errItem of errors) {
-              const srcItem = chunk.find((c) => c.fileName === errItem.fileName);
-              nextFailed.push({
-                id: crypto.randomUUID(),
-                archivoOrigen: errItem.fileName,
-                archivoContenedorZip: srcItem?.zipSource || 'Carga directa',
-                rutaInterna: srcItem?.rutaInterna || errItem.fileName,
-                tamanoBytes: srcItem?.sizeBytes ?? 0,
-                motivo: 'error_ocr',
-                detalleError: errItem.error,
-                fechaIntento: new Date().toISOString(),
-              });
-            }
+            // Persist blob safely without crashing on IndexedDB quota pressure
+            await saveClientDocumentBlob(finalId, item.file).catch(() => {});
 
-            applyVercelState(mergedDocs, nextFailed, localProfileRef.current);
-          }
+            // Commit state in memory immediately and debounce full IndexedDB serialization
+            applyClientState(mergedDocs, nextFailed, localProfileRef.current, undefined, false);
 
-          setQueue((prev) =>
-            prev.map((q) => {
-              if (!chunkIds.has(q.id)) return q;
-              const matched = docs.find((d) => d.archivoOrigen === q.fileName);
-              if (matched) {
-                return { ...q, status: 'completado', documentRecord: matched };
+            setQueue((prev) =>
+              prev.map((q) =>
+                q.id === item.tempId ? { ...q, status: 'completado', documentRecord: doc } : q
+              )
+            );
+
+            // Background-sync to Node server when reachable; never fail/abort batch if token expired
+            if (runtimeRef.current === 'node') {
+              const synced = await syncRecordToNodeBackend(doc, item.file);
+              if (!synced && !pendingSyncIdsRef.current.includes(finalId)) {
+                pendingSyncIdsRef.current = [...pendingSyncIdsRef.current, finalId];
+                scheduleClientDbPersist();
               }
-              const errMatch = errors.find((e) => e.fileName === q.fileName);
-              return {
-                ...q,
-                status: 'error',
-                errorMessage: errMatch?.error || 'No se pudo extraer este archivo.',
-              };
-            })
-          );
-
-          if (runtime === 'node') await refreshDatabase();
-        } catch (chunkErr: unknown) {
-          const msg = chunkErr instanceof Error ? chunkErr.message : 'Error de red';
-          setQueue((prev) =>
-            prev.map((q) =>
-              chunkIds.has(q.id) ? { ...q, status: 'error', errorMessage: msg } : q
-            )
-          );
-          if (runtime === 'vercel') {
-            upsertFailedClientRecords(
-              chunk.map((c) => ({
-                archivoOrigen: c.fileName,
-                archivoContenedorZip: c.zipSource || 'Carga directa',
-                rutaInterna: c.rutaInterna || c.fileName,
-                tamanoBytes: c.sizeBytes,
+            }
+          } catch (err: unknown) {
+            const msg =
+              err instanceof Error ? err.message : 'No se pudo leer el documento localmente.';
+            setQueue((prev) =>
+              prev.map((q) =>
+                q.id === item.tempId ? { ...q, status: 'error', errorMessage: msg } : q
+              )
+            );
+            upsertFailedRecords([
+              {
+                archivoOrigen: item.fileName,
+                archivoContenedorZip: item.zipSource || 'Carga directa',
+                rutaInterna: item.rutaInterna || item.fileName,
+                tamanoBytes: item.sizeBytes,
                 motivo: 'error_ocr',
                 detalleError: msg,
-              }))
-            );
+              },
+            ]);
           }
-        }
-      },
-      () => aborted
-    );
-  };
+        });
+      } finally {
+        flushClientDbPersist();
+      }
+    },
+    [
+      applyClientState,
+      flushClientDbPersist,
+      scheduleClientDbPersist,
+      syncRecordToNodeBackend,
+      upsertFailedRecords,
+    ]
+  );
 
   const handleFilesSelected = async (fileList: FileList | File[]) => {
     setGlobalError(null);
@@ -758,7 +775,7 @@ export default function App() {
 
     try {
       const zipFiles: File[] = [];
-      const looseFiles: File[] = [];
+      const looseFiles: Array<{ file: File; sniffedMime: string | null }> = [];
 
       for (const file of files) {
         const lower = file.name.toLowerCase();
@@ -768,8 +785,23 @@ export default function App() {
           file.type === 'application/x-zip-compressed'
         ) {
           zipFiles.push(file);
+          continue;
+        }
+        const directMime = detectClientMimeType(file.name, file.type);
+        if (directMime) {
+          looseFiles.push({ file, sniffedMime: directMime });
+          continue;
+        }
+        if (file.size > 0) {
+          const headBuf = await file.slice(0, 1024).arrayBuffer();
+          const sniffed = sniffMimeFromHeader(new Uint8Array(headBuf));
+          if (sniffed?.isZip) {
+            zipFiles.push(file);
+            continue;
+          }
+          looseFiles.push({ file, sniffedMime: sniffed?.mimeType ?? null });
         } else {
-          looseFiles.push(file);
+          looseFiles.push({ file, sniffedMime: null });
         }
       }
 
@@ -777,232 +809,108 @@ export default function App() {
         a.name.localeCompare(b.name, 'es', { numeric: true, sensitivity: 'base' })
       );
 
-      if (runtime === 'vercel') {
-        // Browser-side recursive ZIP unpacking (no 4.5 MB ZIP upload cap, no cross-container /tmp loss)
-        const extractedAll: ExtractedClientFile[] = [];
-        const skippedAll: ClientSkippedRecord[] = [];
-        const unpackErrors: string[] = [];
-
-        for (const zipFile of sortedZips) {
-          try {
-            const buf = await zipFile.arrayBuffer();
-            const extractedPerZip: ExtractedClientFile[] = [];
-            await extractZipInBrowserRecursive(buf, zipFile.name, extractedPerZip, skippedAll);
-            if (extractedPerZip.length === 0) {
-              unpackErrors.push(`${zipFile.name}: Sin documentos PDF o imágenes compatibles.`);
-            } else {
-              extractedPerZip.sort((a, b) =>
-                (a.rutaInterna || a.fileName).localeCompare(b.rutaInterna || b.fileName, 'es', {
-                  numeric: true,
-                  sensitivity: 'base',
-                })
-              );
-              extractedAll.push(...extractedPerZip);
-            }
-          } catch (err: unknown) {
-            const detail =
-              err instanceof Error
-                ? `No se pudo abrir el ZIP (${err.message}).`
-                : 'Archivo ZIP corrupto o cifrado.';
-            unpackErrors.push(`${zipFile.name}: ${detail}`);
-            skippedAll.push({
-              archivoOrigen: zipFile.name,
-              archivoContenedorZip: zipFile.name,
-              rutaInterna: zipFile.name,
-              tamanoBytes: zipFile.size,
-              motivo: 'archivo_vacio_o_danado',
-              detalleError: detail,
-            });
-          }
-        }
-
-        for (const lf of looseFiles) {
-          const mime = detectClientMimeType(lf.name, lf.type);
-          if (!mime) {
-            skippedAll.push({
-              archivoOrigen: lf.name,
-              archivoContenedorZip: 'Carga directa',
-              rutaInterna: lf.name,
-              tamanoBytes: lf.size,
-              motivo: 'formato_no_compatible',
-              detalleError: 'Formato no soportado. Usa PDF, PNG, JPG, JPEG o WEBP.',
-            });
-            continue;
-          }
-          if (lf.size === 0) {
-            skippedAll.push({
-              archivoOrigen: lf.name,
-              archivoContenedorZip: 'Carga directa',
-              rutaInterna: lf.name,
-              tamanoBytes: 0,
-              motivo: 'archivo_vacio_o_danado',
-              detalleError: 'El archivo está vacío (0 bytes).',
-            });
-            continue;
-          }
-          extractedAll.push({
-            tempId: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}_${lf.name}`,
-            file: lf,
-            fileName: lf.name,
-            mimeType: mime,
-            sizeBytes: lf.size,
-          });
-        }
-
-        if (skippedAll.length > 0) {
-          upsertFailedClientRecords(skippedAll);
-          setSkippedNotice(
-            `Se registraron ${skippedAll.length} archivo(s) omitido(s) o dañados en Informe No Leídos.`
-          );
-        }
-        if (unpackErrors.length > 0) {
-          setGlobalError(
-            `Advertencia al descomprimir: ${unpackErrors.slice(0, 3).join(' · ')}`
-          );
-        }
-
-        if (extractedAll.length > 0) {
-          setQueue((prev) => [
-            ...prev,
-            ...extractedAll.map((t) => ({
-              id: t.tempId,
-              fileName: t.fileName,
-              zipSource: t.zipSource,
-              rutaInterna: t.rutaInterna,
-              mimeType: t.mimeType,
-              sizeBytes: t.sizeBytes,
-              status: 'en_cola' as const,
-            })),
-          ]);
-          // Keep payload under Vercel 4.5 MB request cap (3.2 MB max chunk)
-          await processDirectChunks(extractedAll, 6, 3.2 * 1024 * 1024);
-        }
-        return;
-      }
-
-      // Node runtime path: concurrent /api/unpack-zip + /api/process-batch-chunk
-      type UnpackedBatch = {
-        batchId: string;
-        zipName: string;
-        items: Array<{
-          itemId: string;
-          fileName: string;
-          mimeType: string;
-          sizeBytes: number;
-          zipSource: string;
-          rutaInterna?: string;
-        }>;
-      };
-
-      const unpackedResults: Array<UnpackedBatch | null> = new Array(sortedZips.length).fill(null);
-      const allSkipped: string[] = [];
+      // 100% browser-local recursive ZIP unpacking for ALL runtimes (zero batch expiration, zero upload cap)
+      const extractedAll: ExtractedClientFile[] = [];
+      const skippedAll: ClientSkippedRecord[] = [];
       const unpackErrors: string[] = [];
 
-      await runWithConcurrency(
-        sortedZips.map((file, idx) => ({ file, idx })),
-        4,
-        async ({ file, idx }) => {
-          try {
-            const formData = new FormData();
-            formData.append('file', file);
-
-            const unpackRes = await fetch('/api/unpack-zip', {
-              method: 'POST',
-              body: formData,
-            });
-            const unpackData = await unpackRes.json();
-
-            if (!unpackRes.ok) {
-              unpackErrors.push(`${file.name}: ${unpackData.error || 'Error descomprimiendo'}`);
-              return;
-            }
-
-            const skippedFiles = (unpackData.skippedFiles as string[]) || [];
-            if (skippedFiles.length > 0) {
-              allSkipped.push(...skippedFiles.map((s) => `${file.name}/${s}`));
-            }
-
-            unpackedResults[idx] = {
-              batchId: unpackData.batchId as string,
-              zipName: file.name,
-              items: unpackData.items as UnpackedBatch['items'],
-            };
-          } catch (err: unknown) {
-            unpackErrors.push(
-              `${file.name}: ${err instanceof Error ? err.message : 'Error de red'}`
+      for (const zipFile of sortedZips) {
+        try {
+          const buf = await zipFile.arrayBuffer();
+          const extractedPerZip: ExtractedClientFile[] = [];
+          await extractZipInBrowserRecursive(buf, zipFile.name, extractedPerZip, skippedAll);
+          if (extractedPerZip.length === 0) {
+            unpackErrors.push(`${zipFile.name}: Sin documentos PDF o imágenes compatibles.`);
+          } else {
+            extractedPerZip.sort((a, b) =>
+              (a.rutaInterna || a.fileName).localeCompare(b.rutaInterna || b.fileName, 'es', {
+                numeric: true,
+                sensitivity: 'base',
+              })
             );
+            extractedAll.push(...extractedPerZip);
           }
+        } catch (err: unknown) {
+          const detail =
+            err instanceof Error
+              ? `No se pudo abrir el ZIP (${err.message}).`
+              : 'Archivo ZIP corrupto o cifrado.';
+          unpackErrors.push(`${zipFile.name}: ${detail}`);
+          skippedAll.push({
+            archivoOrigen: zipFile.name,
+            archivoContenedorZip: zipFile.name,
+            rutaInterna: zipFile.name,
+            tamanoBytes: zipFile.size,
+            motivo: 'archivo_vacio_o_danado',
+            detalleError: detail,
+          });
         }
-      );
+      }
 
-      const unpackedBatches = unpackedResults.filter((b): b is UnpackedBatch => b !== null);
+      for (const { file: lf, sniffedMime } of looseFiles) {
+        if (lf.size === 0) {
+          skippedAll.push({
+            archivoOrigen: lf.name,
+            archivoContenedorZip: 'Carga directa',
+            rutaInterna: lf.name,
+            tamanoBytes: 0,
+            motivo: 'archivo_vacio_o_danado',
+            detalleError: 'El archivo está vacío (0 bytes).',
+          });
+          continue;
+        }
+        if (!sniffedMime) {
+          skippedAll.push({
+            archivoOrigen: lf.name,
+            archivoContenedorZip: 'Carga directa',
+            rutaInterna: lf.name,
+            tamanoBytes: lf.size,
+            motivo: 'formato_no_compatible',
+            detalleError:
+              'Formato no soportado. Usa PDF, PNG, JPG, JPEG, WEBP, GIF, BMP, TIFF o HEIC.',
+          });
+          continue;
+        }
+        extractedAll.push({
+          tempId: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}_${lf.name}`,
+          file: lf,
+          fileName: lf.name,
+          mimeType: sniffedMime,
+          sizeBytes: lf.size,
+        });
+      }
 
+      if (skippedAll.length > 0) {
+        upsertFailedRecords(skippedAll);
+        setSkippedNotice(
+          `Se registraron ${skippedAll.length} archivo(s) omitido(s) o dañados en Informe No Leídos.`
+        );
+      }
       if (unpackErrors.length > 0) {
         setGlobalError(
-          `No se pudieron abrir ${unpackErrors.length} paquete(s) ZIP (registrados en Informe No Leídos): ${unpackErrors.slice(0, 3).join(' · ')}`
+          `Advertencia al descomprimir: ${unpackErrors.slice(0, 3).join(' · ')}`
         );
-        await refreshDatabase();
       }
 
-      if (allSkipped.length > 0) {
-        setSkippedNotice(
-          `Se omitieron ${allSkipped.length} archivo(s) no compatibles (registrados en Informe No Leídos): ${allSkipped
-            .slice(0, 5)
-            .join(', ')}${allSkipped.length > 5 ? '...' : ''}`
-        );
-        await refreshDatabase();
-      }
-
-      if (unpackedBatches.length > 0) {
-        const allNewQueueItems: BatchQueueItem[] = unpackedBatches.flatMap((batch) =>
-          batch.items.map((it) => ({
-            id: it.itemId,
-            batchId: batch.batchId,
-            itemId: it.itemId,
-            fileName: it.fileName,
-            zipSource: it.zipSource,
-            rutaInterna: it.rutaInterna,
-            mimeType: it.mimeType,
-            sizeBytes: it.sizeBytes,
-            status: 'en_cola',
-          }))
-        );
-
-        setQueue((prev) => [...prev, ...allNewQueueItems]);
-
-        const allBatchInputs = unpackedBatches.flatMap((batch) =>
-          batch.items.map((it) => ({
-            batchId: batch.batchId,
-            itemId: it.itemId,
-            queueId: it.itemId,
-            sizeBytes: it.sizeBytes,
-          }))
-        );
-
-        await processBatchItems(allBatchInputs);
-      }
-
-      if (looseFiles.length > 0) {
-        const taggedLoose: ExtractedClientFile[] = looseFiles.map((file) => ({
-          tempId: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}_${file.name}`,
-          file,
-          fileName: file.name,
-          mimeType: file.type || 'application/octet-stream',
-          sizeBytes: file.size,
-        }));
+      if (extractedAll.length > 0) {
+        for (const item of extractedAll) {
+          queuedFilesRef.current.set(item.tempId, item);
+        }
 
         setQueue((prev) => [
           ...prev,
-          ...taggedLoose.map((t) => ({
+          ...extractedAll.map((t) => ({
             id: t.tempId,
             fileName: t.fileName,
+            zipSource: t.zipSource,
+            rutaInterna: t.rutaInterna,
             mimeType: t.mimeType,
             sizeBytes: t.sizeBytes,
             status: 'en_cola' as const,
           })),
         ]);
 
-        await processDirectChunks(taggedLoose, 8, 12 * 1024 * 1024);
+        await analyzeFilesLocallyInBrowser(extractedAll);
       }
     } catch (err: unknown) {
       setGlobalError(err instanceof Error ? err.message : 'Error procesando archivos.');
@@ -1012,178 +920,144 @@ export default function App() {
   };
 
   const handleRetryFailed = async () => {
-    const retryable = queue.filter(
-      (q) => q.status === 'error' && q.batchId && q.itemId
-    );
-    if (retryable.length === 0) return;
+    const retryItems = queue
+      .filter((q) => q.status === 'error')
+      .map((q) => queuedFilesRef.current.get(q.id))
+      .filter((item): item is ExtractedClientFile => Boolean(item));
+    if (retryItems.length === 0) return;
 
     setGlobalError(null);
     setIsProcessing(true);
     try {
-      await processBatchItems(
-        retryable.map((q) => ({
-          batchId: q.batchId!,
-          itemId: q.itemId!,
-          queueId: q.id,
-          sizeBytes: q.sizeBytes,
-        }))
-      );
+      await analyzeFilesLocallyInBrowser(retryItems);
     } finally {
       setIsProcessing(false);
     }
   };
 
   const handleSaveDocumentEdits = async (id: string, updates: Partial<DocumentRecord>) => {
-    if (runtime === 'vercel') {
-      const nextDocs = localDocsRef.current.map((d) => {
-        if (d.id !== id) return d;
-        const updated: DocumentRecord = { ...d, ...updates, id: d.id };
-        if (updates.aspiranteNombre !== undefined || updates.aspiranteIdentificacion !== undefined) {
-          updated.applicantId = computeApplicantKey(
-            updated.aspiranteNombre,
-            updated.aspiranteIdentificacion
-          );
-        }
-        return updated;
-      });
-      applyVercelState(nextDocs, localFailedRef.current, localProfileRef.current);
-      return;
-    }
-
-    const res = await fetch(`/api/documents/${id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(updates),
+    const nextDocs = localDocsRef.current.map((d) => {
+      if (d.id !== id) return d;
+      const updated: DocumentRecord = { ...d, ...updates, id: d.id };
+      if (updates.aspiranteNombre !== undefined || updates.aspiranteIdentificacion !== undefined) {
+        updated.applicantId = computeApplicantKey(
+          updated.aspiranteNombre,
+          updated.aspiranteIdentificacion
+        );
+      }
+      return updated;
     });
-    if (!res.ok) {
-      const data = await res.json();
-      setGlobalError(data.error || 'No se pudieron guardar los cambios.');
-      return;
+    applyClientState(nextDocs, localFailedRef.current, localProfileRef.current);
+
+    if (runtime === 'node') {
+      await safeFetchJson(`/api/documents/${id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(updates),
+      });
     }
-    await refreshDatabase();
   };
 
   const handleDeleteDocument = async (id: string) => {
-    if (runtime === 'vercel') {
-      const nextDocs = localDocsRef.current.filter((d) => d.id !== id);
-      if (inspectedDocId === id) setInspectedDocId(null);
-      applyVercelState(nextDocs, localFailedRef.current, localProfileRef.current);
-      return;
-    }
+    const nextDocs = localDocsRef.current.filter((d) => d.id !== id);
+    if (inspectedDocId === id) setInspectedDocId(null);
+    await deleteClientDocumentBlob(id);
+    applyClientState(
+      nextDocs,
+      localFailedRef.current,
+      localProfileRef.current,
+      pendingSyncIdsRef.current.filter((pid) => pid !== id)
+    );
 
-    const res = await fetch(`/api/documents/${id}`, { method: 'DELETE' });
-    if (res.ok) {
-      if (inspectedDocId === id) {
-        setInspectedDocId(null);
-      }
-      await refreshDatabase();
+    if (runtime === 'node') {
+      await safeFetchJson(`/api/documents/${id}`, { method: 'DELETE' });
     }
   };
 
   const handleDeleteApplicant = async (applicantId: string) => {
-    if (runtime === 'vercel') {
-      const nextDocs = localDocsRef.current.filter((d) => d.applicantId !== applicantId);
-      if (inspectedApplicantId === applicantId) {
-        setInspectedApplicantId(null);
-        setInspectedDocId(null);
-      }
-      applyVercelState(nextDocs, localFailedRef.current, localProfileRef.current);
-      return;
+    const removedIds = localDocsRef.current
+      .filter((d) => d.applicantId === applicantId)
+      .map((d) => d.id);
+    const nextDocs = localDocsRef.current.filter((d) => d.applicantId !== applicantId);
+    if (inspectedApplicantId === applicantId) {
+      setInspectedApplicantId(null);
+      setInspectedDocId(null);
     }
+    await Promise.all(removedIds.map((rid) => deleteClientDocumentBlob(rid)));
+    const removedSet = new Set(removedIds);
+    applyClientState(
+      nextDocs,
+      localFailedRef.current,
+      localProfileRef.current,
+      pendingSyncIdsRef.current.filter((pid) => !removedSet.has(pid))
+    );
 
-    const res = await fetch(`/api/applicants/${applicantId}`, { method: 'DELETE' });
-    if (res.ok) {
-      if (inspectedApplicantId === applicantId) {
-        setInspectedApplicantId(null);
-        setInspectedDocId(null);
-      }
-      await refreshDatabase();
+    if (runtime === 'node') {
+      await safeFetchJson(`/api/applicants/${applicantId}`, { method: 'DELETE' });
     }
   };
 
   const handleClearDatabase = async () => {
-    if (runtime === 'vercel') {
-      setInspectedApplicantId(null);
-      setInspectedDocId(null);
-      setQueue([]);
-      applyVercelState([], [], localProfileRef.current);
-      return;
-    }
+    setInspectedApplicantId(null);
+    setInspectedDocId(null);
+    setQueue([]);
+    queuedFilesRef.current.clear();
+    await clearClientDb(localProfileRef.current);
+    applyClientState([], [], localProfileRef.current, []);
 
-    const res = await fetch('/api/database', { method: 'DELETE' });
-    if (res.ok) {
-      setInspectedApplicantId(null);
-      setInspectedDocId(null);
-      setQueue([]);
-      await refreshDatabase();
+    if (runtime === 'node') {
+      await safeFetchJson('/api/database', { method: 'DELETE' });
     }
   };
 
   const handleSaveRequirements = async (profile: RequirementsProfile) => {
-    if (runtime === 'vercel') {
-      applyVercelState(localDocsRef.current, localFailedRef.current, profile);
-      return;
-    }
+    applyClientState(localDocsRef.current, localFailedRef.current, profile);
 
-    const res = await fetch('/api/requirements', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(profile),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setGlobalError(data.error || 'No se pudo actualizar el perfil de requisitos.');
-      return;
-    }
-    if (data.requirementsProfile) {
-      setRequirementsProfile(data.requirementsProfile);
-    }
-    if (data.applicants) {
-      setApplicants(data.applicants);
+    if (runtime === 'node') {
+      await safeFetchJson('/api/requirements', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(profile),
+      });
     }
   };
 
   const handleRetryFailedRecord = async (item: FailedDocumentRecord) => {
-    if (!item.batchId || !item.itemId) return;
+    const matched = Array.from(queuedFilesRef.current.values()).find(
+      (f) =>
+        (f.zipSource || 'Carga directa') === item.archivoContenedorZip &&
+        ((item.rutaInterna && f.rutaInterna === item.rutaInterna) ||
+          f.fileName === item.archivoOrigen)
+    );
+    if (!matched) {
+      setGlobalError(
+        `Vuelve a seleccionar ${item.archivoOrigen} para reintentar su lectura local.`
+      );
+      return;
+    }
+
     setIsProcessing(true);
     try {
-      const res = await fetch('/api/process-batch-item', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ batchId: item.batchId, itemId: item.itemId, readerMode: 'local_free' }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setGlobalError(data.error || `No se pudo reintentar ${item.archivoOrigen}.`);
-      }
-      await refreshDatabase();
+      await analyzeFilesLocallyInBrowser([matched]);
     } finally {
       setIsProcessing(false);
     }
   };
 
   const handleDeleteFailedRecord = async (id: string) => {
-    if (runtime === 'vercel') {
-      const nextFailed = localFailedRef.current.filter((f) => f.id !== id);
-      applyVercelState(localDocsRef.current, nextFailed, localProfileRef.current);
-      return;
-    }
+    const nextFailed = localFailedRef.current.filter((f) => f.id !== id);
+    applyClientState(localDocsRef.current, nextFailed, localProfileRef.current);
 
-    const res = await fetch(`/api/failed-documents/${id}`, { method: 'DELETE' });
-    if (res.ok) {
-      await refreshDatabase();
+    if (runtime === 'node') {
+      await safeFetchJson(`/api/failed-documents/${id}`, { method: 'DELETE' });
     }
   };
 
   const handleClearFailedRecords = async () => {
-    if (runtime === 'vercel') {
-      applyVercelState(localDocsRef.current, [], localProfileRef.current);
-      return;
-    }
+    applyClientState(localDocsRef.current, [], localProfileRef.current);
 
-    const res = await fetch('/api/failed-documents', { method: 'DELETE' });
-    if (res.ok) {
-      await refreshDatabase();
+    if (runtime === 'node') {
+      await safeFetchJson('/api/failed-documents', { method: 'DELETE' });
     }
   };
 
@@ -1193,16 +1067,6 @@ export default function App() {
       format === 'xlsx'
         ? 'Revision_Aspirantes_Banco_Instructores.xlsx'
         : 'Aspirantes_Banco_Instructores.csv';
-
-    if (runtime === 'node') {
-      const link = document.createElement('a');
-      link.href = endpoint;
-      link.download = fileName;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      return;
-    }
 
     try {
       const strippedDocs = documents.map(({ previewDataUrl: _ignored, ...rest }) => rest);
@@ -1215,22 +1079,27 @@ export default function App() {
           requirementsProfile,
         }),
       });
-      if (!res.ok) {
-        throw new Error('No se pudo generar el archivo de exportación.');
+      const contentType = res.headers.get('content-type') || '';
+      if (res.ok && !contentType.includes('text/html') && !contentType.includes('application/json')) {
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = fileName;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        return;
       }
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = fileName;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-    } catch (err: unknown) {
-      setGlobalError(
-        err instanceof Error ? err.message : 'Error descargando el reporte.'
-      );
+    } catch {
+      // Fall back seamlessly to local browser export
+    }
+
+    if (format === 'xlsx') {
+      downloadClientWorkbookXlsx(applicants, documents, requirementsProfile, failedDocuments);
+    } else {
+      downloadClientCsv(applicants);
     }
   };
 
@@ -1462,7 +1331,10 @@ export default function App() {
               onDismissError={() => setGlobalError(null)}
               onFilesSelected={handleFilesSelected}
               onRetryFailed={handleRetryFailed}
-              onClearQueue={() => setQueue([])}
+              onClearQueue={() => {
+                setQueue([]);
+                queuedFilesRef.current.clear();
+              }}
               onInspectDocument={(doc) => {
                 setInspectedApplicantId(null);
                 setInspectedDocId(doc.id);

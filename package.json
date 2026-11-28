@@ -24,6 +24,7 @@
     "motion": "^12.23.24",
     "multer": "^2.5.0",
     "mupdf": "^1.28.6",
+    "pdfjs-dist": "^6.5.438",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "tesseract.js": "^7.0.0",
