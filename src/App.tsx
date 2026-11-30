@@ -2,6 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import JSZip from 'jszip';
 import {
   Briefcase,
+  ChevronLeft,
+  ChevronRight,
+  ClipboardList,
   Download,
   FileText,
   FileUp,
@@ -18,6 +21,7 @@ import { ClassifiedDocumentsView } from './components/ClassifiedDocumentsView';
 import { IngestionWorkspace } from './components/IngestionWorkspace';
 import { InspectorDrawer } from './components/InspectorDrawer';
 import { UnreadableReportView } from './components/UnreadableReportView';
+import { VacanciesView } from './components/VacanciesView';
 import type {
   ApplicantProfile,
   BatchQueueItem,
@@ -25,6 +29,8 @@ import type {
   FailedDocumentReason,
   FailedDocumentRecord,
   RequirementsProfile,
+  VacancyApplicantLink,
+  VacancyRecord,
 } from './types/documents';
 import {
   computeApplicantKey,
@@ -32,6 +38,7 @@ import {
   deduplicateDocuments,
   DEFAULT_REQUIREMENTS_PROFILE,
   findDuplicateDocumentIndex,
+  normalizeKey,
   resolveApplicantIdForNewDocument,
 } from './utils/applicantConsolidation';
 import { analyzeDocumentInBrowser, prewarmBrowserOcr } from './utils/browserDocumentAnalyzer';
@@ -44,8 +51,16 @@ import {
   saveClientDbState,
   saveClientDocumentBlob,
 } from './utils/localStorageDb';
+import { vacancyToRequirementsProfile } from './utils/vacancyUtils';
 
-type ActiveSection = 'upload' | 'applicants' | 'academic' | 'labor' | 'classified' | 'unreadable';
+type ActiveSection =
+  | 'upload'
+  | 'applicants'
+  | 'vacancies'
+  | 'academic'
+  | 'labor'
+  | 'classified'
+  | 'unreadable';
 type AppRuntime = 'node' | 'vercel';
 
 interface DatabaseStats {
@@ -61,6 +76,7 @@ interface DatabaseStats {
 const SECTION_LABELS: Record<ActiveSection, string> = {
   upload: 'Carga y Análisis',
   applicants: 'Hojas de Vida y Perfil',
+  vacancies: 'Vacantes / Necesidades',
   academic: 'Certificados Académicos',
   labor: 'Certificaciones Laborales',
   classified: 'Todos los Documentos',
@@ -333,6 +349,7 @@ async function runWithConcurrency<T>(
 export default function App() {
   const [section, setSection] = useState<ActiveSection>('upload');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [runtime, setRuntime] = useState<AppRuntime>('node');
 
   const [applicants, setApplicants] = useState<ApplicantProfile[]>([]);
@@ -340,6 +357,8 @@ export default function App() {
   const [failedDocuments, setFailedDocuments] = useState<FailedDocumentRecord[]>([]);
   const [requirementsProfile, setRequirementsProfile] =
     useState<RequirementsProfile>(DEFAULT_REQUIREMENTS_PROFILE);
+  const [vacancies, setVacancies] = useState<VacancyRecord[]>([]);
+  const [vacancyLinks, setVacancyLinks] = useState<VacancyApplicantLink[]>([]);
   const [stats, setStats] = useState<DatabaseStats>({
     totalAspirantes: 0,
     totalDocumentos: 0,
@@ -363,6 +382,8 @@ export default function App() {
   const localDocsRef = useRef<DocumentRecord[]>([]);
   const localFailedRef = useRef<FailedDocumentRecord[]>([]);
   const localProfileRef = useRef<RequirementsProfile>(DEFAULT_REQUIREMENTS_PROFILE);
+  const localVacanciesRef = useRef<VacancyRecord[]>([]);
+  const localVacancyLinksRef = useRef<VacancyApplicantLink[]>([]);
   const pendingSyncIdsRef = useRef<string[]>([]);
   const queuedFilesRef = useRef<Map<string, ExtractedClientFile>>(new Map());
   const runtimeRef = useRef<AppRuntime>('node');
@@ -379,6 +400,8 @@ export default function App() {
       failedDocuments: localFailedRef.current,
       requirementsProfile: localProfileRef.current,
       pendingSyncIds: pendingSyncIdsRef.current,
+      vacancies: localVacanciesRef.current,
+      vacancyLinks: localVacancyLinksRef.current,
     });
   }, []);
 
@@ -391,9 +414,26 @@ export default function App() {
         failedDocuments: localFailedRef.current,
         requirementsProfile: localProfileRef.current,
         pendingSyncIds: pendingSyncIdsRef.current,
+        vacancies: localVacanciesRef.current,
+        vacancyLinks: localVacancyLinksRef.current,
       });
     }, 1500);
   }, []);
+
+  const applyVacancyState = useCallback(
+    (nextVacancies: VacancyRecord[], nextLinks: VacancyApplicantLink[], persistImmediately = true) => {
+      localVacanciesRef.current = nextVacancies;
+      localVacancyLinksRef.current = nextLinks;
+      setVacancies(nextVacancies);
+      setVacancyLinks(nextLinks);
+      if (persistImmediately) {
+        flushClientDbPersist();
+      } else {
+        scheduleClientDbPersist();
+      }
+    },
+    [flushClientDbPersist, scheduleClientDbPersist]
+  );
 
   const applyClientState = useCallback(
     (
@@ -475,6 +515,8 @@ export default function App() {
         documents: DocumentRecord[];
         failedDocuments?: FailedDocumentRecord[];
         requirementsProfile?: RequirementsProfile;
+        vacancies?: VacancyRecord[];
+        vacancyLinks?: VacancyApplicantLink[];
         stats: DatabaseStats;
         runtime?: AppRuntime;
       }>('/api/database');
@@ -483,6 +525,10 @@ export default function App() {
         const detectedRuntime: AppRuntime = serverData?.runtime === 'vercel' ? 'vercel' : runtimeRef.current;
         runtimeRef.current = detectedRuntime;
         setRuntime(detectedRuntime);
+        localVacanciesRef.current = localSnapshot.vacancies;
+        localVacancyLinksRef.current = localSnapshot.vacancyLinks;
+        setVacancies(localSnapshot.vacancies);
+        setVacancyLinks(localSnapshot.vacancyLinks);
         applyClientState(
           localSnapshot.documents,
           localSnapshot.failedDocuments,
@@ -515,6 +561,13 @@ export default function App() {
         ? { ...DEFAULT_REQUIREMENTS_PROFILE, ...serverData.requirementsProfile }
         : localSnapshot.requirementsProfile;
       const mergedFailed = serverData.failedDocuments ?? localSnapshot.failedDocuments;
+      const mergedVacancies = serverData.vacancies ?? localSnapshot.vacancies;
+      const mergedLinks = serverData.vacancyLinks ?? localSnapshot.vacancyLinks;
+
+      localVacanciesRef.current = mergedVacancies;
+      localVacancyLinksRef.current = mergedLinks;
+      setVacancies(mergedVacancies);
+      setVacancyLinks(mergedLinks);
 
       applyClientState(mergedDocs, mergedFailed, mergedProfile, stillPending);
     } catch {
@@ -979,12 +1032,15 @@ export default function App() {
       .filter((d) => d.applicantId === applicantId)
       .map((d) => d.id);
     const nextDocs = localDocsRef.current.filter((d) => d.applicantId !== applicantId);
+    const nextLinks = localVacancyLinksRef.current.filter((l) => l.applicantId !== applicantId);
     if (inspectedApplicantId === applicantId) {
       setInspectedApplicantId(null);
       setInspectedDocId(null);
     }
     await Promise.all(removedIds.map((rid) => deleteClientDocumentBlob(rid)));
     const removedSet = new Set(removedIds);
+    localVacancyLinksRef.current = nextLinks;
+    setVacancyLinks(nextLinks);
     applyClientState(
       nextDocs,
       localFailedRef.current,
@@ -1002,6 +1058,8 @@ export default function App() {
     setInspectedDocId(null);
     setQueue([]);
     queuedFilesRef.current.clear();
+    localVacancyLinksRef.current = [];
+    setVacancyLinks([]);
     await clearClientDb(localProfileRef.current);
     applyClientState([], [], localProfileRef.current, []);
 
@@ -1020,6 +1078,149 @@ export default function App() {
         body: JSON.stringify(profile),
       });
     }
+  };
+
+  const handleImportVacancies = async (imported: VacancyRecord[], replaceAll: boolean) => {
+    let nextVacancies: VacancyRecord[];
+    let nextLinks = [...localVacancyLinksRef.current];
+
+    if (replaceAll) {
+      nextVacancies = imported;
+      const validIds = new Set(imported.map((v) => v.id));
+      nextLinks = nextLinks.filter((l) => validIds.has(l.vacancyId));
+    } else {
+      nextVacancies = [...localVacanciesRef.current];
+      for (const vac of imported) {
+        const idx = nextVacancies.findIndex(
+          (existing) =>
+            existing.id === vac.id ||
+            normalizeKey(existing.codigo) === normalizeKey(vac.codigo)
+        );
+        if (idx !== -1) {
+          nextVacancies[idx] = { ...vac, id: nextVacancies[idx].id };
+        } else {
+          nextVacancies.push(vac);
+        }
+      }
+    }
+
+    applyVacancyState(nextVacancies, nextLinks);
+
+    if (runtime === 'node') {
+      const res = await safeFetchJson<{
+        vacancies?: VacancyRecord[];
+        vacancyLinks?: VacancyApplicantLink[];
+      }>('/api/vacancies/bulk', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ vacancies: imported, replaceAll }),
+      });
+      if (res?.vacancies) {
+        applyVacancyState(res.vacancies, res.vacancyLinks ?? nextLinks);
+      }
+    }
+  };
+
+  const handleSaveVacancy = async (vacancy: VacancyRecord) => {
+    const nextVacancies = [...localVacanciesRef.current];
+    const idx = nextVacancies.findIndex(
+      (existing) =>
+        existing.id === vacancy.id ||
+        normalizeKey(existing.codigo) === normalizeKey(vacancy.codigo)
+    );
+    if (idx !== -1) {
+      nextVacancies[idx] = { ...vacancy, id: nextVacancies[idx].id };
+    } else {
+      nextVacancies.push(vacancy);
+    }
+
+    applyVacancyState(nextVacancies, localVacancyLinksRef.current);
+
+    if (runtime === 'node') {
+      const res = await safeFetchJson<{ vacancies?: VacancyRecord[] }>('/api/vacancies', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(vacancy),
+      });
+      if (res?.vacancies) {
+        applyVacancyState(res.vacancies, localVacancyLinksRef.current);
+      }
+    }
+  };
+
+  const handleDeleteVacancy = async (id: string) => {
+    const nextVacancies = localVacanciesRef.current.filter((v) => v.id !== id);
+    const nextLinks = localVacancyLinksRef.current.filter((l) => l.vacancyId !== id);
+    applyVacancyState(nextVacancies, nextLinks);
+
+    if (runtime === 'node') {
+      await safeFetchJson(`/api/vacancies/${id}`, { method: 'DELETE' });
+    }
+  };
+
+  const handleClearVacancies = async () => {
+    applyVacancyState([], []);
+
+    if (runtime === 'node') {
+      await safeFetchJson('/api/vacancies', { method: 'DELETE' });
+    }
+  };
+
+  const handleLinkApplicantToVacancy = async (vacancyId: string, applicantId: string) => {
+    const nextLinks = [...localVacancyLinksRef.current];
+    const idx = nextLinks.findIndex(
+      (l) => l.vacancyId === vacancyId && l.applicantId === applicantId
+    );
+    const entry: VacancyApplicantLink = {
+      vacancyId,
+      applicantId,
+      fechaVinculacion: new Date().toISOString(),
+    };
+    if (idx !== -1) nextLinks[idx] = entry;
+    else nextLinks.push(entry);
+
+    applyVacancyState(localVacanciesRef.current, nextLinks);
+
+    if (runtime === 'node') {
+      const res = await safeFetchJson<{ vacancyLinks?: VacancyApplicantLink[] }>(
+        '/api/vacancy-links',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ vacancyId, applicantId }),
+        }
+      );
+      if (res?.vacancyLinks) {
+        applyVacancyState(localVacanciesRef.current, res.vacancyLinks);
+      }
+    }
+  };
+
+  const handleUnlinkApplicantFromVacancy = async (vacancyId: string, applicantId: string) => {
+    const nextLinks = localVacancyLinksRef.current.filter(
+      (l) => !(l.vacancyId === vacancyId && l.applicantId === applicantId)
+    );
+    applyVacancyState(localVacanciesRef.current, nextLinks);
+
+    if (runtime === 'node') {
+      const res = await safeFetchJson<{ vacancyLinks?: VacancyApplicantLink[] }>(
+        '/api/vacancy-links',
+        {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ vacancyId, applicantId }),
+        }
+      );
+      if (res?.vacancyLinks) {
+        applyVacancyState(localVacanciesRef.current, res.vacancyLinks);
+      }
+    }
+  };
+
+  const handleEvaluateBankWithVacancy = async (vacancy: VacancyRecord) => {
+    const profile = vacancyToRequirementsProfile(vacancy);
+    await handleSaveRequirements(profile);
+    setSection('applicants');
   };
 
   const handleRetryFailedRecord = async (item: FailedDocumentRecord) => {
@@ -1077,6 +1278,8 @@ export default function App() {
           documents: strippedDocs,
           failedDocuments,
           requirementsProfile,
+          vacancies,
+          vacancyLinks,
         }),
       });
       const contentType = res.headers.get('content-type') || '';
@@ -1097,7 +1300,14 @@ export default function App() {
     }
 
     if (format === 'xlsx') {
-      downloadClientWorkbookXlsx(applicants, documents, requirementsProfile, failedDocuments);
+      downloadClientWorkbookXlsx(
+        applicants,
+        documents,
+        requirementsProfile,
+        failedDocuments,
+        vacancies,
+        vacancyLinks
+      );
     } else {
       downloadClientCsv(applicants);
     }
@@ -1110,109 +1320,202 @@ export default function App() {
     ? documents.find((d) => d.id === inspectedDocId) ?? null
     : null;
 
-  const navItems: Array<{
-    id: ActiveSection;
-    label: string;
-    count?: number;
-    Icon: typeof FileUp;
+  const navGroups: Array<{
+    groupLabel: string;
+    items: Array<{
+      id: ActiveSection;
+      label: string;
+      count?: number;
+      Icon: typeof FileUp;
+    }>;
   }> = [
-    { id: 'upload', label: 'Carga y Análisis', Icon: FileUp },
-    { id: 'applicants', label: 'Hojas de Vida y Perfil', count: stats.totalAspirantes, Icon: Users },
-    { id: 'classified', label: 'Todos los Documentos', count: stats.totalDocumentos, Icon: FileText },
     {
-      id: 'academic',
-      label: 'Certificados Académicos',
-      count: stats.academicos,
-      Icon: GraduationCap,
+      groupLabel: 'General',
+      items: [
+        { id: 'upload', label: 'Carga y Análisis', Icon: FileUp },
+        {
+          id: 'applicants',
+          label: 'Hojas de Vida y Perfil',
+          count: stats.totalAspirantes,
+          Icon: Users,
+        },
+      ],
     },
-    { id: 'labor', label: 'Certificaciones Laborales', count: stats.laborales, Icon: Briefcase },
-    { id: 'unreadable', label: 'Informe No Leídos', count: stats.noLeidos, Icon: FileWarning },
+    {
+      groupLabel: 'Necesidades de contratación',
+      items: [
+        {
+          id: 'vacancies',
+          label: 'Vacantes / Necesidades',
+          count: vacancies.length,
+          Icon: ClipboardList,
+        },
+      ],
+    },
+    {
+      groupLabel: 'Base Documental',
+      items: [
+        {
+          id: 'classified',
+          label: 'Todos los Documentos',
+          count: stats.totalDocumentos,
+          Icon: FileText,
+        },
+        {
+          id: 'academic',
+          label: 'Certificados Académicos',
+          count: stats.academicos,
+          Icon: GraduationCap,
+        },
+        {
+          id: 'labor',
+          label: 'Certificaciones Laborales',
+          count: stats.laborales,
+          Icon: Briefcase,
+        },
+        {
+          id: 'unreadable',
+          label: 'Informe No Leídos',
+          count: stats.noLeidos,
+          Icon: FileWarning,
+        },
+      ],
+    },
   ];
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 flex">
+    <div className="min-h-screen bg-[#F4F7FB] text-slate-900 flex">
       {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 bg-white border-r border-slate-200 z-30">
-        <div className="min-h-16 px-5 py-3 flex items-center border-b border-slate-200">
+      <aside
+        className={`hidden lg:flex lg:flex-col lg:fixed lg:inset-y-0 bg-white border-r border-[#E5EAF2] z-30 transition-[width] duration-200 ${
+          sidebarCollapsed ? 'lg:w-20' : 'lg:w-64'
+        }`}
+      >
+        {/* Collapse toggle button on border matching reference layout */}
+        <button
+          type="button"
+          onClick={() => setSidebarCollapsed((v) => !v)}
+          aria-label={sidebarCollapsed ? 'Expandir menú lateral' : 'Contraer menú lateral'}
+          className="hidden lg:flex items-center justify-center w-6 h-11 rounded-l-lg bg-[#0B479D] text-white shadow-sm hover:bg-[#093A82] transition-colors absolute -left-0 translate-x-full right-0 top-64 -ml-3 cursor-pointer z-40"
+          style={{ left: 'auto', right: '-12px' }}
+        >
+          {sidebarCollapsed ? (
+            <ChevronRight className="h-3.5 w-3.5" />
+          ) : (
+            <ChevronLeft className="h-3.5 w-3.5" />
+          )}
+        </button>
+
+        <div
+          className={`min-h-16 px-5 py-3.5 flex items-center border-b border-[#E5EAF2] ${
+            sidebarCollapsed ? 'justify-center px-3' : ''
+          }`}
+        >
           <button
             type="button"
             onClick={() => setSection('upload')}
-            className="font-display text-sm font-bold leading-snug tracking-tight text-slate-900 text-left cursor-pointer"
+            title="Base de Aspirantes Banco de Instructores"
+            className="flex items-center gap-2.5 text-left cursor-pointer"
           >
-            Base de Aspirantes Banco de Instructores
+            <span className="h-8 w-8 rounded-full bg-[#EBF3FE] text-[#0B479D] font-display text-xs font-bold flex items-center justify-center shrink-0">
+              BI
+            </span>
+            {!sidebarCollapsed && (
+              <span className="font-display text-[13px] font-bold leading-snug tracking-tight text-slate-900">
+                Base de Aspirantes Banco de Instructores
+              </span>
+            )}
           </button>
         </div>
 
-        <nav className="flex-1 px-3 py-5 space-y-1 overflow-y-auto" aria-label="Navegación principal">
-          {navItems.map(({ id, label, count, Icon }) => {
-            const active = section === id;
-            return (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setSection(id)}
-                className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
-                  active
-                    ? 'bg-blue-50 text-blue-700'
-                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
-                }`}
-              >
-                <span className="flex items-center gap-2.5 min-w-0">
-                  <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span className="truncate">{label}</span>
-                </span>
-                {typeof count === 'number' && (
-                  <span className="font-mono text-xs tabular-nums text-slate-400 shrink-0">
-                    {count}
-                  </span>
-                )}
-              </button>
-            );
-          })}
+        <nav
+          className="flex-1 px-3 py-5 space-y-5 overflow-y-auto"
+          aria-label="Navegación principal"
+        >
+          {navGroups.map((group) => (
+            <div key={group.groupLabel} className="space-y-1.5">
+              {!sidebarCollapsed && (
+                <p className="px-3 text-[11px] font-medium text-slate-400">
+                  {group.groupLabel}
+                </p>
+              )}
+              <div className="space-y-1">
+                {group.items.map(({ id, label, count, Icon }) => {
+                  const active = section === id;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setSection(id)}
+                      title={sidebarCollapsed ? label : undefined}
+                      className={`w-full flex items-center ${
+                        sidebarCollapsed ? 'justify-center px-2' : 'justify-between px-3.5'
+                      } gap-2 py-2.5 text-[13px] font-medium rounded-full transition-colors whitespace-nowrap cursor-pointer ${
+                        active
+                          ? 'bg-[#0B479D] text-white shadow-xs'
+                          : 'text-slate-700 hover:text-[#0B479D] hover:bg-[#EEF4FC]'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                        {!sidebarCollapsed && <span className="truncate">{label}</span>}
+                      </span>
+                      {!sidebarCollapsed && typeof count === 'number' && (
+                        <span
+                          className={`font-mono text-xs tabular-nums shrink-0 ${
+                            active ? 'text-blue-100' : 'text-slate-400'
+                          }`}
+                        >
+                          {count}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
         </nav>
 
-        <div className="p-4 border-t border-slate-200 space-y-3 text-xs">
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between text-slate-600">
-              <span>Aspirantes registrados</span>
-              <span className="font-mono font-semibold text-slate-900 tabular-nums">
-                {stats.totalAspirantes}
-              </span>
+        <div className="p-3 border-t border-[#E5EAF2] space-y-2.5 text-xs">
+          {!sidebarCollapsed && (
+            <div className="bg-[#F8FAFD] border border-[#E5EAF2] rounded-2xl p-3 space-y-1.5">
+              <div className="flex items-center justify-between text-slate-600">
+                <span>Aspirantes</span>
+                <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                  {stats.totalAspirantes}
+                </span>
+              </div>
+              <div className="flex items-center justify-between text-slate-600">
+                <span>Documentos</span>
+                <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                  {stats.totalDocumentos}
+                </span>
+              </div>
+              <div className="flex items-center justify-between text-slate-600">
+                <span>Acad. / Lab.</span>
+                <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                  {stats.academicos} / {stats.laborales}
+                </span>
+              </div>
+              <div className="flex items-center justify-between text-slate-600">
+                <span>No leídos</span>
+                <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                  {stats.noLeidos}
+                </span>
+              </div>
             </div>
-            <div className="flex items-center justify-between text-slate-600">
-              <span>Documentos analizados</span>
-              <span className="font-mono font-semibold text-slate-900 tabular-nums">
-                {stats.totalDocumentos}
-              </span>
-            </div>
-            <div className="flex items-center justify-between text-slate-600">
-              <span>Hojas de vida (CV)</span>
-              <span className="font-mono font-semibold text-slate-900 tabular-nums">
-                {stats.hojasDeVida}
-              </span>
-            </div>
-            <div className="flex items-center justify-between text-slate-600">
-              <span>Académicos / Laborales</span>
-              <span className="font-mono font-semibold text-slate-900 tabular-nums">
-                {stats.academicos} / {stats.laborales}
-              </span>
-            </div>
-            <div className="flex items-center justify-between text-slate-600">
-              <span>No leídos / error</span>
-              <span className="font-mono font-semibold text-slate-900 tabular-nums">
-                {stats.noLeidos}
-              </span>
-            </div>
-          </div>
+          )}
 
           {(stats.totalDocumentos > 0 || stats.noLeidos > 0) && (
             <button
               type="button"
               onClick={handleClearDatabase}
-              className="w-full flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-red-700 hover:bg-red-50 border border-slate-200 rounded-lg transition-colors cursor-pointer"
+              title={sidebarCollapsed ? 'Vaciar base de datos' : undefined}
+              className="w-full flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-600 hover:text-red-700 hover:bg-red-50 border border-[#E5EAF2] rounded-full transition-colors cursor-pointer"
             >
-              <Trash2 className="h-3.5 w-3.5" />
-              <span>Vaciar base de datos</span>
+              <Trash2 className="h-3.5 w-3.5 shrink-0" />
+              {!sidebarCollapsed && <span>Vaciar base de datos</span>}
             </button>
           )}
         </div>
@@ -1221,17 +1524,22 @@ export default function App() {
       {/* Mobile Sidebar Overlay */}
       {mobileMenuOpen && (
         <div
-          className="fixed inset-0 z-40 bg-slate-900/40 lg:hidden"
+          className="fixed inset-0 z-40 bg-slate-900/35 lg:hidden"
           onClick={() => setMobileMenuOpen(false)}
         >
           <aside
-            className="w-72 h-full bg-white border-r border-slate-200 flex flex-col"
+            className="w-72 h-full bg-white border-r border-[#E5EAF2] flex flex-col"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="min-h-14 px-5 py-2.5 flex items-center justify-between gap-2 border-b border-slate-200">
-              <span className="font-display text-sm font-bold leading-snug tracking-tight text-slate-900">
-                Base de Aspirantes Banco de Instructores
-              </span>
+            <div className="min-h-14 px-5 py-3 flex items-center justify-between gap-2 border-b border-[#E5EAF2]">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="h-7 w-7 rounded-full bg-[#EBF3FE] text-[#0B479D] font-display text-xs font-bold flex items-center justify-center shrink-0">
+                  BI
+                </span>
+                <span className="font-display text-xs font-bold leading-snug tracking-tight text-slate-900 truncate">
+                  Base de Aspirantes
+                </span>
+              </div>
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(false)}
@@ -1241,70 +1549,87 @@ export default function App() {
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <nav className="flex-1 p-3 space-y-1">
-              {navItems.map(({ id, label, count, Icon }) => {
-                const active = section === id;
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    onClick={() => {
-                      setSection(id);
-                      setMobileMenuOpen(false);
-                    }}
-                    className={`w-full flex items-center justify-between px-3 py-2.5 text-sm font-medium rounded-lg ${
-                      active ? 'bg-blue-50 text-blue-700' : 'text-slate-700 hover:bg-slate-50'
-                    }`}
-                  >
-                    <span className="flex items-center gap-2.5">
-                      <Icon className="h-4 w-4 shrink-0" />
-                      <span>{label}</span>
-                    </span>
-                    {typeof count === 'number' && (
-                      <span className="font-mono text-xs tabular-nums text-slate-400">
-                        {count}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
+            <nav className="flex-1 p-3 space-y-4 overflow-y-auto">
+              {navGroups.map((group) => (
+                <div key={group.groupLabel} className="space-y-1">
+                  <p className="px-3 text-[11px] font-medium text-slate-400">
+                    {group.groupLabel}
+                  </p>
+                  {group.items.map(({ id, label, count, Icon }) => {
+                    const active = section === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => {
+                          setSection(id);
+                          setMobileMenuOpen(false);
+                        }}
+                        className={`w-full flex items-center justify-between px-3.5 py-2.5 text-sm font-medium rounded-full transition-colors ${
+                          active
+                            ? 'bg-[#0B479D] text-white'
+                            : 'text-slate-700 hover:bg-[#EEF4FC] hover:text-[#0B479D]'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2.5">
+                          <Icon className="h-4 w-4 shrink-0" />
+                          <span>{label}</span>
+                        </span>
+                        {typeof count === 'number' && (
+                          <span
+                            className={`font-mono text-xs tabular-nums ${
+                              active ? 'text-blue-100' : 'text-slate-400'
+                            }`}
+                          >
+                            {count}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              ))}
             </nav>
           </aside>
         </div>
       )}
 
       {/* Main Content Area */}
-      <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
-        <header className="h-16 bg-white border-b border-slate-200 px-4 sm:px-8 flex items-center justify-between gap-6 sticky top-0 z-20">
+      <div
+        className={`flex-1 flex flex-col min-w-0 transition-[padding] duration-200 ${
+          sidebarCollapsed ? 'lg:pl-20' : 'lg:pl-64'
+        }`}
+      >
+        <header className="h-16 bg-white/95 backdrop-blur-xs border-b border-[#E5EAF2] px-4 sm:px-8 flex items-center justify-between gap-6 sticky top-0 z-20">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
               aria-label="Abrir navegación"
-              className="lg:hidden p-2 -ml-2 text-slate-600 hover:text-slate-900 rounded-lg"
+              className="lg:hidden p-2 -ml-2 text-slate-600 hover:text-[#0B479D] rounded-lg"
             >
               <Menu className="h-5 w-5" />
             </button>
 
             <div className="flex items-center gap-2 text-sm min-w-0">
               <span className="text-slate-400 hidden sm:inline whitespace-nowrap">
-                Base Documental
+                Banco de Instructores
               </span>
               <span className="text-slate-300 hidden sm:inline" aria-hidden="true">
                 /
               </span>
-              <span className="font-medium text-slate-900 truncate">
+              <span className="font-semibold text-slate-900 truncate">
                 {SECTION_LABELS[section]}
               </span>
             </div>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0">
             {stats.totalDocumentos > 0 && (
               <button
                 type="button"
                 onClick={() => handleDownloadExport('xlsx')}
-                className="hidden sm:inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="hidden sm:inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-[#15803D] bg-white border border-[#16A34A] rounded-full hover:bg-[#F0FDF4] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Download className="h-3.5 w-3.5" />
                 <span>Exportar Excel</span>
@@ -1313,7 +1638,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setSection('upload')}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0B479D] rounded-full hover:bg-[#093A82] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <FileUp className="h-3.5 w-3.5" />
               <span>Subir Documentos</span>
@@ -1321,7 +1646,7 @@ export default function App() {
           </div>
         </header>
 
-        <main className="flex-1 p-4 sm:p-8 max-w-[1360px] w-full mx-auto">
+        <main className="flex-1 p-4 sm:p-7 max-w-[1380px] w-full mx-auto">
           {section === 'upload' && (
             <IngestionWorkspace
               queue={queue}
@@ -1358,8 +1683,12 @@ export default function App() {
             <ApplicantsView
               applicants={applicants}
               requirementsProfile={requirementsProfile}
+              vacancies={vacancies}
+              vacancyLinks={vacancyLinks}
               isLoading={isLoadingDb}
               onSaveRequirements={handleSaveRequirements}
+              onLinkVacancy={handleLinkApplicantToVacancy}
+              onUnlinkVacancy={handleUnlinkApplicantFromVacancy}
               onSelectApplicant={(applicant) => {
                 setInspectedApplicantId(applicant.id);
                 setInspectedDocId(applicant.documentos[0]?.id ?? null);
@@ -1372,6 +1701,25 @@ export default function App() {
               onExportExcel={() => handleDownloadExport('xlsx')}
               onExportCsv={() => handleDownloadExport('csv')}
               onNavigateToUpload={() => setSection('upload')}
+            />
+          )}
+
+          {section === 'vacancies' && (
+            <VacanciesView
+              vacancies={vacancies}
+              applicants={applicants}
+              vacancyLinks={vacancyLinks}
+              onImportVacancies={handleImportVacancies}
+              onSaveVacancy={handleSaveVacancy}
+              onDeleteVacancy={handleDeleteVacancy}
+              onClearVacancies={handleClearVacancies}
+              onLinkApplicant={handleLinkApplicantToVacancy}
+              onUnlinkApplicant={handleUnlinkApplicantFromVacancy}
+              onEvaluateBankWithVacancy={handleEvaluateBankWithVacancy}
+              onSelectApplicant={(applicant) => {
+                setInspectedApplicantId(applicant.id);
+                setInspectedDocId(applicant.documentos[0]?.id ?? null);
+              }}
             />
           )}
 
@@ -1419,6 +1767,10 @@ export default function App() {
       <InspectorDrawer
         applicant={inspectedApplicant}
         document={inspectedDoc}
+        vacancies={vacancies}
+        vacancyLinks={vacancyLinks}
+        onLinkVacancy={handleLinkApplicantToVacancy}
+        onUnlinkVacancy={handleUnlinkApplicantFromVacancy}
         onClose={() => {
           setInspectedApplicantId(null);
           setInspectedDocId(null);

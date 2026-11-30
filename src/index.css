@@ -6,9 +6,20 @@
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 }
 
+:root {
+  --canvas-bg: #f4f7fb;
+  --surface-card: #ffffff;
+  --surface-soft: #eef4fc;
+  --border-subtle: #e5eaf2;
+  --brand-blue: #0b479d;
+  --brand-blue-hover: #093a82;
+  --brand-green: #16a34a;
+}
+
 @layer base {
   html {
     font-family: var(--font-sans);
+    background-color: var(--canvas-bg);
   }
 
   h1, h2, h3, h4, .font-display {

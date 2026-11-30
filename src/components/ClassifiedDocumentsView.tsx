@@ -117,68 +117,70 @@ export function ClassifiedDocumentsView({
       </div>
 
       {/* Search, Sort & Classification Tabs */}
-      <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between bg-white p-3 border border-slate-200 rounded-xl">
-        <div className="flex flex-col sm:flex-row gap-2.5 flex-1">
-          <div className="relative flex-1 max-w-md">
-            <Search className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="search"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Buscar por ZIP, archivo, aspirante, institución o carrera..."
-              className="w-full pl-9 pr-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-blue-600"
-            />
+      <div className="flex flex-col gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            {(
+              [
+                { id: 'todos', label: `Todos (${counts.todos})` },
+                { id: 'hoja_de_vida', label: `Hojas de Vida (${counts.hoja_de_vida})` },
+                { id: 'academico', label: `Académicos (${counts.academico})` },
+                { id: 'laboral', label: `Laborales (${counts.laboral})` },
+                { id: 'otro', label: `Otros (${counts.otro})` },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setCategoryFilter(tab.id)}
+                className={`px-3.5 py-1.5 text-xs font-semibold rounded-full border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  categoryFilter === tab.id
+                    ? 'bg-[#0B479D] border-[#0B479D] text-white'
+                    : 'bg-white border-[#0B479D] text-[#0B479D] hover:bg-[#EEF4FC]'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
           </div>
 
-          <div className="inline-flex items-center gap-2 px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600 shrink-0">
-            <ArrowUpDown className="h-3.5 w-3.5 text-slate-400 shrink-0" />
-            <label htmlFor="sort-classified" className="sr-only">
-              Ordenar documentos
-            </label>
-            <select
-              id="sort-classified"
-              value={sortBy}
-              onChange={(e) => setSortBy(e.target.value as SortKey)}
-              className="bg-transparent text-slate-800 font-medium focus:outline-none cursor-pointer"
-            >
-              <option value="zip_archivo">Ordenar: Paquete ZIP y Archivo</option>
-              <option value="aspirante">Ordenar: Aspirante (A-Z)</option>
-              <option value="categoria">Ordenar: Clasificación</option>
-              <option value="fecha_desc">Ordenar: Fecha más reciente</option>
-              <option value="fecha_asc">Ordenar: Fecha más antigua</option>
-            </select>
-          </div>
-        </div>
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+            <div className="relative sm:w-72">
+              <input
+                type="search"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Buscar documento, ZIP o aspirante..."
+                className="w-full pl-4 pr-10 py-2 text-sm bg-white border border-[#D8E1EE] rounded-full text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#0B479D]"
+              />
+              <Search className="h-4 w-4 text-slate-400 absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            </div>
 
-        <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg self-start lg:self-auto overflow-x-auto">
-          {(
-            [
-              { id: 'todos', label: `Todos (${counts.todos})` },
-              { id: 'hoja_de_vida', label: `Hojas de Vida (${counts.hoja_de_vida})` },
-              { id: 'academico', label: `Académicos (${counts.academico})` },
-              { id: 'laboral', label: `Laborales (${counts.laboral})` },
-              { id: 'otro', label: `Otros (${counts.otro})` },
-            ] as const
-          ).map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setCategoryFilter(tab.id)}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                categoryFilter === tab.id
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
+            <div className="inline-flex items-center gap-2 px-3.5 py-2 bg-white border border-[#D8E1EE] rounded-full text-xs text-slate-600 shrink-0">
+              <ArrowUpDown className="h-3.5 w-3.5 text-[#0B479D] shrink-0" />
+              <label htmlFor="sort-classified" className="sr-only">
+                Ordenar documentos
+              </label>
+              <select
+                id="sort-classified"
+                value={sortBy}
+                onChange={(e) => setSortBy(e.target.value as SortKey)}
+                className="bg-transparent text-slate-800 font-medium focus:outline-none cursor-pointer"
+              >
+                <option value="zip_archivo">Ordenar: Paquete ZIP y Archivo</option>
+                <option value="aspirante">Ordenar: Aspirante (A-Z)</option>
+                <option value="categoria">Ordenar: Clasificación</option>
+                <option value="fecha_desc">Ordenar: Fecha más reciente</option>
+                <option value="fecha_asc">Ordenar: Fecha más antigua</option>
+              </select>
+            </div>
+          </div>
         </div>
       </div>
 
       {documents.length === 0 ? (
-        <div className="bg-white border border-slate-200 rounded-xl p-12 text-center">
-          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-lg bg-slate-100 text-slate-500 border border-slate-200">
+        <div className="bg-white border border-[#E5EAF2] rounded-2xl p-12 text-center">
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-[#EBF3FE] text-[#0B479D]">
             <FileText className="h-5 w-5" />
           </div>
           <h2 className="mt-4 text-base font-semibold text-slate-900">
@@ -191,24 +193,24 @@ export function ClassifiedDocumentsView({
           <button
             type="button"
             onClick={onNavigateToUpload}
-            className="mt-5 inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors cursor-pointer"
+            className="mt-5 inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-[#0B479D] rounded-full hover:bg-[#093A82] transition-colors cursor-pointer"
           >
             <Upload className="h-4 w-4" />
             <span>Cargar Documentos</span>
           </button>
         </div>
       ) : filtered.length === 0 ? (
-        <div className="bg-white border border-slate-200 rounded-xl p-10 text-center">
+        <div className="bg-white border border-[#E5EAF2] rounded-2xl p-10 text-center">
           <p className="text-sm font-medium text-slate-900">
             Sin documentos que coincidan con el filtro seleccionado
           </p>
         </div>
       ) : (
-        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="bg-white border border-[#E5EAF2] rounded-2xl overflow-hidden shadow-[0_1px_3px_rgba(15,23,42,0.03)]">
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
+                <tr className="border-b border-[#E5EAF2] bg-[#F8FAFD] text-xs font-medium text-slate-500">
                   <th className="py-3 px-4">Archivo / Paquete ZIP</th>
                   <th className="py-3 px-4">Clasificación</th>
                   <th className="py-3 px-4">Aspirante</th>
@@ -282,11 +284,11 @@ export function ClassifiedDocumentsView({
                         className="py-3 px-4 text-right whitespace-nowrap"
                         onClick={(e) => e.stopPropagation()}
                       >
-                        <div className="inline-flex items-center gap-1">
+                        <div className="inline-flex items-center gap-1.5">
                           <button
                             type="button"
                             onClick={() => onSelectDocument(doc)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-50 rounded-md transition-colors cursor-pointer"
+                            className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-[#0B479D] border border-[#BBD0F0] hover:bg-[#EEF4FC] rounded-full transition-colors cursor-pointer"
                           >
                             <Eye className="h-3.5 w-3.5" />
                             <span>Detalle</span>
@@ -295,7 +297,7 @@ export function ClassifiedDocumentsView({
                             type="button"
                             onClick={() => onDeleteDocument(doc.id)}
                             aria-label={`Eliminar ${doc.archivoOrigen}`}
-                            className="p-1.5 text-slate-400 hover:text-red-700 hover:bg-red-50 rounded-md transition-colors cursor-pointer"
+                            className="p-1.5 text-slate-400 hover:text-red-700 hover:bg-red-50 rounded-full transition-colors cursor-pointer"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </button>

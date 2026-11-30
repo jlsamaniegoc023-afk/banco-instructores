@@ -16,7 +16,7 @@ export function StatusIndicator({
     verdict === 'autentico'
       ? {
           label: 'Auténtico',
-          textClass: 'text-emerald-700',
+          textClass: 'text-[#15803D]',
           Icon: CheckCircle2,
         }
       : verdict === 'revision'

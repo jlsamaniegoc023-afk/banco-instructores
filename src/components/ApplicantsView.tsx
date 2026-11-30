@@ -13,10 +13,13 @@ import {
   FileText,
   FolderOpen,
   GraduationCap,
+  Link2,
   Search,
   SlidersHorizontal,
   Trash2,
+  Unlink,
   Upload,
+  User,
   XCircle,
 } from 'lucide-react';
 import type {
@@ -24,6 +27,8 @@ import type {
   DocumentRecord,
   ProfileMatchStatus,
   RequirementsProfile,
+  VacancyApplicantLink,
+  VacancyRecord,
 } from '../types/documents';
 import {
   categorizeApplicantDocuments,
@@ -32,12 +37,20 @@ import {
   type DossierMainTab,
   type EducationLevelKey,
 } from '../utils/dossierClassification';
+import {
+  evaluateApplicantAgainstVacancy,
+  vacancyToRequirementsProfile,
+} from '../utils/vacancyUtils';
 
 interface ApplicantsViewProps {
   applicants: ApplicantProfile[];
   requirementsProfile: RequirementsProfile;
+  vacancies: VacancyRecord[];
+  vacancyLinks: VacancyApplicantLink[];
   isLoading: boolean;
   onSaveRequirements: (profile: RequirementsProfile) => Promise<void>;
+  onLinkVacancy: (vacancyId: string, applicantId: string) => Promise<void>;
+  onUnlinkVacancy: (vacancyId: string, applicantId: string) => Promise<void>;
   onSelectApplicant: (applicant: ApplicantProfile) => void;
   onSelectDocument: (applicant: ApplicantProfile, doc: DocumentRecord) => void;
   onDeleteApplicant: (applicantId: string) => void;
@@ -45,6 +58,8 @@ interface ApplicantsViewProps {
   onExportCsv: () => void;
   onNavigateToUpload: () => void;
 }
+
+type ExtendedDossierTab = DossierMainTab | 'vacantes';
 
 type ApplicantSortKey = 'nombre_asc' | 'cumplimiento' | 'docs_desc' | 'exp_desc';
 type EducationSubTab = 'todos' | EducationLevelKey;
@@ -123,7 +138,11 @@ function ApplicantDossierCard({
   applicant,
   isExpanded,
   requirementsActive,
+  vacancies,
+  linkedVacancyIds,
   onToggleExpand,
+  onLinkVacancy,
+  onUnlinkVacancy,
   onSelectApplicant,
   onSelectDocument,
   onDeleteApplicant,
@@ -131,7 +150,11 @@ function ApplicantDossierCard({
   applicant: ApplicantProfile;
   isExpanded: boolean;
   requirementsActive: boolean;
+  vacancies: VacancyRecord[];
+  linkedVacancyIds: Set<string>;
   onToggleExpand: () => void;
+  onLinkVacancy: (vacancyId: string, applicantId: string) => Promise<void>;
+  onUnlinkVacancy: (vacancyId: string, applicantId: string) => Promise<void>;
   onSelectApplicant: (applicant: ApplicantProfile) => void;
   onSelectDocument: (applicant: ApplicantProfile, doc: DocumentRecord) => void;
   onDeleteApplicant: (applicantId: string) => void;
@@ -141,13 +164,32 @@ function ApplicantDossierCard({
     [applicant.documentos]
   );
 
-  const [mainTab, setMainTab] = useState<DossierMainTab>(() => {
+  const [mainTab, setMainTab] = useState<ExtendedDossierTab>(() => {
     if (categorized.educacion.length > 0) return 'educacion';
     if (categorized.capacitaciones.length > 0) return 'capacitaciones';
     if (categorized.laboral.length > 0) return 'laboral';
     return 'otros';
   });
   const [eduLevelTab, setEduLevelTab] = useState<EducationSubTab>('todos');
+  const [selectedVacancyToAdd, setSelectedVacancyToAdd] = useState('');
+
+  const linkedVacancies = useMemo(
+    () => vacancies.filter((v) => linkedVacancyIds.has(v.id)),
+    [vacancies, linkedVacancyIds]
+  );
+
+  const vacancyEvaluations = useMemo(() => {
+    return vacancies
+      .map((vac) => ({
+        vacancy: vac,
+        evalResult: evaluateApplicantAgainstVacancy(applicant, vac),
+        isLinked: linkedVacancyIds.has(vac.id),
+      }))
+      .sort((a, b) => {
+        if (a.isLinked !== b.isLinked) return a.isLinked ? -1 : 1;
+        return b.evalResult.puntaje - a.evalResult.puntaje;
+      });
+  }, [vacancies, applicant, linkedVacancyIds]);
 
   const eduCounts = useMemo(() => {
     const counts: Record<EducationLevelKey, number> = {
@@ -173,17 +215,17 @@ function ApplicantDossierCard({
   const cvDocument = applicant.documentos.find((d) => d.categoria === 'hoja_de_vida');
 
   return (
-    <article className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-      {/* Applicant Header Row */}
+    <article className="bg-white border border-[#E5EAF2] rounded-2xl overflow-hidden shadow-[0_1px_3px_rgba(15,23,42,0.03)]">
+      {/* Applicant Header Row matching reference card layout */}
       <div
         onClick={onToggleExpand}
-        className="p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 hover:bg-slate-50/70 transition-colors cursor-pointer"
+        className="px-5 py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 hover:bg-[#F8FAFD] transition-colors cursor-pointer"
       >
         <div className="flex items-start gap-3 min-w-0 flex-1">
           <button
             type="button"
             aria-label={isExpanded ? 'Contraer resumen' : 'Expandir resumen'}
-            className="mt-0.5 p-1 text-slate-400 hover:text-slate-700 rounded cursor-pointer shrink-0"
+            className="mt-1 p-1 text-slate-400 hover:text-[#0B479D] rounded-full cursor-pointer shrink-0"
           >
             {isExpanded ? (
               <ChevronDown className="h-4 w-4" />
@@ -192,10 +234,9 @@ function ApplicantDossierCard({
             )}
           </button>
 
-          <div className="min-w-0 flex-1 space-y-1">
-            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-              <h3 className="text-base font-semibold text-slate-900">{applicant.nombreCompleto}</h3>
-              <span className="text-xs font-mono text-slate-500 tabular-nums">
+          <div className="min-w-0 flex-1 space-y-1.5">
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+              <span className="text-[11px] font-mono text-slate-400 tabular-nums">
                 ID: {applicant.identificacion}
               </span>
               {requirementsActive && evalPerfil && (
@@ -208,64 +249,107 @@ function ApplicantDossierCard({
               )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-600">
-              <span className="font-medium text-slate-800">{applicant.profesionPrincipal}</span>
-              <span aria-hidden="true">·</span>
-              <span>Nivel: {applicant.nivelAcademicoMaximo}</span>
-              <span aria-hidden="true">·</span>
-              <span>Experiencia: {applicant.experienciaTotalEstimada}</span>
-              <span aria-hidden="true">·</span>
-              <span className="font-mono tabular-nums text-slate-500">
-                {categorized.educacion.length} educ. · {categorized.capacitaciones.length} cap. ·{' '}
-                {categorized.laboral.length} lab. · {categorized.otros.length} otros
+            <h3 className="text-[15px] font-semibold text-slate-900 leading-snug">
+              {applicant.nombreCompleto}
+            </h3>
+
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-600">
+              <span className="font-medium text-[#0B479D]">{applicant.profesionPrincipal}</span>
+              <span className="text-slate-300" aria-hidden="true">
+                ·
               </span>
+              <span>Nivel: {applicant.nivelAcademicoMaximo}</span>
+              <span className="text-slate-300" aria-hidden="true">
+                ·
+              </span>
+              <span className="truncate max-w-[260px]">{applicant.ultimaEmpresa}</span>
+              {linkedVacancies.length > 0 && (
+                <>
+                  <span className="text-slate-300" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="inline-flex items-center gap-1 font-medium text-[#15803D]">
+                    <Link2 className="h-3 w-3 shrink-0" />
+                    <span className="truncate max-w-[260px]">
+                      {linkedVacancies.map((v) => v.codigo).join(', ')}
+                    </span>
+                  </span>
+                </>
+              )}
             </div>
           </div>
         </div>
 
-        <div
-          className="flex items-center gap-2 shrink-0 pl-8 lg:pl-0"
-          onClick={(e) => e.stopPropagation()}
-        >
-          <button
-            type="button"
-            onClick={onToggleExpand}
-            className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200/80 rounded-md transition-colors whitespace-nowrap cursor-pointer"
-          >
-            {isExpanded ? 'Ocultar detalle' : 'Ver pestañas'}
-          </button>
-          <button
-            type="button"
-            onClick={() => onSelectApplicant(applicant)}
-            className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-md transition-colors whitespace-nowrap cursor-pointer"
-          >
-            <Eye className="h-3.5 w-3.5" />
-            <span>Ficha completa</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => onDeleteApplicant(applicant.id)}
-            aria-label={`Eliminar aspirante ${applicant.nombreCompleto}`}
-            className="p-1.5 text-slate-400 hover:text-red-700 hover:bg-red-50 rounded-md transition-colors cursor-pointer"
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-          </button>
+        <div className="flex flex-wrap items-center justify-between lg:justify-end gap-5 pl-8 lg:pl-0 shrink-0">
+          <div className="flex items-center gap-6 text-xs">
+            <div>
+              <p className="font-mono font-semibold text-slate-900 tabular-nums text-sm">
+                {applicant.totalDocumentos}
+              </p>
+              <p className="text-slate-500 whitespace-nowrap">
+                {applicant.totalDocumentos === 1 ? 'documento' : 'documentos'}
+              </p>
+            </div>
+            <div>
+              <p className="font-mono font-semibold text-slate-900 tabular-nums text-sm">
+                {categorized.educacion.length} / {categorized.capacitaciones.length} /{' '}
+                {categorized.laboral.length}
+              </p>
+              <p className="text-slate-500 whitespace-nowrap">
+                educ. · cap. · lab. ({applicant.experienciaTotalEstimada})
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0" onClick={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              onClick={onToggleExpand}
+              title={isExpanded ? 'Ocultar pestañas' : 'Ver pestañas'}
+              aria-label={isExpanded ? 'Ocultar pestañas' : 'Ver pestañas'}
+              className={`w-9 h-9 rounded-full border flex items-center justify-center transition-colors cursor-pointer ${
+                isExpanded
+                  ? 'bg-[#0B479D] border-[#0B479D] text-white'
+                  : 'bg-white border-[#BBD0F0] text-[#0B479D] hover:bg-[#EEF4FC]'
+              }`}
+            >
+              <Eye className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => onSelectApplicant(applicant)}
+              title="Abrir ficha completa"
+              aria-label={`Abrir ficha completa de ${applicant.nombreCompleto}`}
+              className="w-9 h-9 rounded-full border border-[#BBD0F0] bg-white text-[#0B479D] hover:bg-[#EEF4FC] flex items-center justify-center transition-colors cursor-pointer"
+            >
+              <User className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => onDeleteApplicant(applicant.id)}
+              title="Eliminar aspirante"
+              aria-label={`Eliminar aspirante ${applicant.nombreCompleto}`}
+              className="w-9 h-9 rounded-full border border-[#E5EAF2] bg-white text-slate-400 hover:text-red-700 hover:border-red-200 hover:bg-red-50 flex items-center justify-center transition-colors cursor-pointer"
+            >
+              <Trash2 className="h-4 w-4" />
+            </button>
+          </div>
         </div>
       </div>
 
       {/* Expanded Dossier: Summary + Requirements + 4 Structured Tabs */}
       {isExpanded && (
-        <div className="border-t border-slate-200 bg-slate-50/40 p-5 space-y-5">
+        <div className="border-t border-[#E5EAF2] bg-[#F8FAFD] p-5 space-y-4">
           {/* Executive CV Summary + Profile Checklist */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-2">
+            <div className="bg-white border border-[#E5EAF2] rounded-xl p-4 space-y-2">
               <div className="flex items-center justify-between gap-2">
-                <p className="text-xs font-semibold text-slate-700">Resumen de Hoja de Vida</p>
+                <p className="text-xs font-semibold text-slate-800">Resumen de Hoja de Vida</p>
                 {cvDocument && (
                   <button
                     type="button"
                     onClick={() => onSelectDocument(applicant, cvDocument)}
-                    className="text-xs font-medium text-blue-700 hover:underline cursor-pointer"
+                    className="text-xs font-medium text-[#0B479D] hover:underline cursor-pointer"
                   >
                     Ver archivo CV
                   </button>
@@ -274,7 +358,7 @@ function ApplicantDossierCard({
               <p className="text-xs text-slate-600 leading-relaxed">{applicant.resumenCv}</p>
             </div>
 
-            <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-2">
+            <div className="bg-white border border-[#E5EAF2] rounded-xl p-4 space-y-2">
               <div className="flex items-center justify-between">
                 <p className="text-xs font-semibold text-slate-700">
                   Verificación contra Perfil de Requisitos
@@ -310,8 +394,8 @@ function ApplicantDossierCard({
           </div>
 
           {/* 4 Main Dossier Tabs: Educación | Capacitaciones | Experiencia Laboral | Otros */}
-          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-            <div className="px-4 pt-3 border-b border-slate-200 bg-slate-50/70 flex items-center gap-1 sm:gap-2 overflow-x-auto">
+          <div className="bg-white border border-[#E5EAF2] rounded-xl overflow-hidden">
+            <div className="px-4 pt-3 border-b border-[#E5EAF2] bg-[#F8FAFD] flex items-center gap-1 sm:gap-2 overflow-x-auto">
               {(
                 [
                   {
@@ -338,6 +422,12 @@ function ApplicantDossierCard({
                     count: categorized.otros.length,
                     Icon: FileText,
                   },
+                  {
+                    id: 'vacantes',
+                    label: 'Vacantes',
+                    count: linkedVacancies.length,
+                    Icon: Link2,
+                  },
                 ] as const
               ).map(({ id, label, count, Icon }) => {
                 const active = mainTab === id;
@@ -346,9 +436,9 @@ function ApplicantDossierCard({
                     key={id}
                     type="button"
                     onClick={() => setMainTab(id)}
-                    className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       active
-                        ? 'border-blue-700 text-blue-700 bg-white rounded-t-md'
+                        ? 'border-[#0B479D] text-[#0B479D] bg-white rounded-t-lg'
                         : 'border-transparent text-slate-600 hover:text-slate-900'
                     }`}
                   >
@@ -365,14 +455,14 @@ function ApplicantDossierCard({
             {/* TAB 1: EDUCACIÓN (Bachillerato, Técnico, Tecnólogo, Profesional, Especialización, Maestría) */}
             {mainTab === 'educacion' && (
               <div>
-                <div className="px-4 py-2.5 border-b border-slate-100 bg-white flex flex-wrap items-center gap-1.5">
+                <div className="px-4 py-2.5 border-b border-[#E5EAF2] bg-white flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
                     onClick={() => setEduLevelTab('todos')}
-                    className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                    className={`px-3 py-1 text-xs font-medium rounded-full transition-colors whitespace-nowrap cursor-pointer ${
                       eduLevelTab === 'todos'
-                        ? 'bg-blue-700 text-white'
-                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200/70'
+                        ? 'bg-[#0B479D] text-white'
+                        : 'bg-white border border-[#BBD0F0] text-[#0B479D] hover:bg-[#EEF4FC]'
                     }`}
                   >
                     Todos ({categorized.educacion.length})
@@ -385,11 +475,11 @@ function ApplicantDossierCard({
                         key={lvl.key}
                         type="button"
                         onClick={() => setEduLevelTab(lvl.key)}
-                        className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                        className={`px-3 py-1 text-xs font-medium rounded-full transition-colors whitespace-nowrap cursor-pointer ${
                           active
-                            ? 'bg-blue-700 text-white'
+                            ? 'bg-[#0B479D] text-white'
                             : cnt > 0
-                              ? 'bg-slate-100 text-slate-800 hover:bg-slate-200/70'
+                              ? 'bg-[#EEF4FC] text-[#0B479D] hover:bg-[#DCE9FC]'
                               : 'bg-slate-50 text-slate-400 hover:text-slate-600'
                         }`}
                       >
@@ -454,7 +544,7 @@ function ApplicantDossierCard({
                                   e.stopPropagation();
                                   onSelectDocument(applicant, doc);
                                 }}
-                                className="text-blue-700 hover:underline font-medium cursor-pointer"
+                                className="text-[#0B479D] hover:underline font-medium cursor-pointer"
                               >
                                 Ver soporte
                               </button>
@@ -526,7 +616,7 @@ function ApplicantDossierCard({
                                   e.stopPropagation();
                                   onSelectDocument(applicant, doc);
                                 }}
-                                className="text-blue-700 hover:underline font-medium cursor-pointer"
+                                className="text-[#0B479D] hover:underline font-medium cursor-pointer"
                               >
                                 Ver soporte
                               </button>
@@ -603,7 +693,7 @@ function ApplicantDossierCard({
                                   e.stopPropagation();
                                   onSelectDocument(applicant, doc);
                                 }}
-                                className="text-blue-700 hover:underline font-medium cursor-pointer"
+                                className="text-[#0B479D] hover:underline font-medium cursor-pointer"
                               >
                                 Ver soporte
                               </button>
@@ -677,7 +767,7 @@ function ApplicantDossierCard({
                                   e.stopPropagation();
                                   onSelectDocument(applicant, doc);
                                 }}
-                                className="text-blue-700 hover:underline font-medium cursor-pointer"
+                                className="text-[#0B479D] hover:underline font-medium cursor-pointer"
                               >
                                 Ver soporte
                               </button>
@@ -687,6 +777,139 @@ function ApplicantDossierCard({
                       </tbody>
                     </table>
                   </div>
+                )}
+              </div>
+            )}
+
+            {/* TAB 5: VACANTES RELACIONADAS */}
+            {mainTab === 'vacantes' && (
+              <div className="p-4 space-y-4">
+                {vacancies.length === 0 ? (
+                  <p className="text-xs text-slate-500 text-center py-4">
+                    No hay vacantes cargadas en el banco aún. Ve a &ldquo;Necesidades / Vacantes&rdquo;
+                    en el menú para subir tu Excel o crear vacantes manualmente.
+                  </p>
+                ) : (
+                  <>
+                    <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+                      <select
+                        value={selectedVacancyToAdd}
+                        onChange={(e) => setSelectedVacancyToAdd(e.target.value)}
+                        className="flex-1 px-3.5 py-2 text-xs bg-[#F8FAFD] border border-[#D8E1EE] rounded-full text-slate-900 focus:bg-white focus:border-[#0B479D] focus:outline-none"
+                      >
+                        <option value="">Selecciona una vacante del banco para vincular...</option>
+                        {vacancyEvaluations
+                          .filter((item) => !item.isLinked)
+                          .map(({ vacancy, evalResult }) => (
+                            <option key={vacancy.id} value={vacancy.id}>
+                              {vacancy.codigo} — {vacancy.titulo} ({evalResult.puntaje}% afinidad)
+                            </option>
+                          ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={!selectedVacancyToAdd}
+                        onClick={async () => {
+                          if (!selectedVacancyToAdd) return;
+                          await onLinkVacancy(selectedVacancyToAdd, applicant.id);
+                          setSelectedVacancyToAdd('');
+                        }}
+                        className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0B479D] rounded-full hover:bg-[#093A82] disabled:opacity-40 transition-colors shrink-0 cursor-pointer"
+                      >
+                        <Link2 className="h-3.5 w-3.5" />
+                        <span>Relacionar vacante</span>
+                      </button>
+                    </div>
+
+                    {linkedVacancies.length > 0 && (
+                      <div className="space-y-2">
+                        <p className="text-xs font-semibold text-slate-700">
+                          Vacantes vinculadas a este aspirante ({linkedVacancies.length})
+                        </p>
+                        <div className="divide-y divide-[#EEF2F7] border border-[#E5EAF2] rounded-xl">
+                          {vacancyEvaluations
+                            .filter((item) => item.isLinked)
+                            .map(({ vacancy, evalResult }) => (
+                              <div
+                                key={vacancy.id}
+                                className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs"
+                              >
+                                <div className="min-w-0">
+                                  <p className="font-semibold text-slate-900 truncate">
+                                    <span className="font-mono text-[#0B479D] mr-1.5">
+                                      {vacancy.codigo}
+                                    </span>
+                                    {vacancy.titulo}
+                                  </p>
+                                  <p className="text-slate-500 truncate">
+                                    Programa: {vacancy.programa} ·{' '}
+                                    <span className="font-semibold text-[#15803D] tabular-nums">
+                                      {evalResult.puntaje}% afinidad
+                                    </span>
+                                  </p>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => void onUnlinkVacancy(vacancy.id, applicant.id)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-600 border border-[#D8E1EE] rounded-full hover:text-red-700 hover:bg-red-50 hover:border-red-200 transition-colors shrink-0 cursor-pointer"
+                                >
+                                  <Unlink className="h-3 w-3" />
+                                  <span>Desvincular</span>
+                                </button>
+                              </div>
+                            ))}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="space-y-2">
+                      <p className="text-xs font-semibold text-slate-700">
+                        Vacantes compatibles sugeridas automáticamente
+                      </p>
+                      <div className="divide-y divide-[#EEF2F7] border border-[#E5EAF2] rounded-xl max-h-56 overflow-y-auto">
+                        {vacancyEvaluations
+                          .filter((item) => !item.isLinked)
+                          .slice(0, 8)
+                          .map(({ vacancy, evalResult }) => (
+                            <div
+                              key={vacancy.id}
+                              className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs"
+                            >
+                              <div className="min-w-0">
+                                <p className="font-medium text-slate-900 truncate">
+                                  <span className="font-mono text-slate-500 mr-1.5">
+                                    {vacancy.codigo}
+                                  </span>
+                                  {vacancy.titulo}
+                                </p>
+                                <p className="text-slate-500 truncate">
+                                  {evalResult.observacionResumen} ·{' '}
+                                  <span
+                                    className={`font-semibold tabular-nums ${
+                                      evalResult.estado === 'cumple'
+                                        ? 'text-[#15803D]'
+                                        : evalResult.estado === 'parcial'
+                                          ? 'text-amber-700'
+                                          : 'text-slate-500'
+                                    }`}
+                                  >
+                                    {evalResult.puntaje}%
+                                  </span>
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => void onLinkVacancy(vacancy.id, applicant.id)}
+                                className="inline-flex items-center gap-1 px-3 py-1 text-xs font-medium text-[#0B479D] border border-[#BBD0F0] bg-white rounded-full hover:bg-[#EEF4FC] transition-colors shrink-0 cursor-pointer"
+                              >
+                                <Link2 className="h-3 w-3" />
+                                <span>Vincular</span>
+                              </button>
+                            </div>
+                          ))}
+                      </div>
+                    </div>
+                  </>
                 )}
               </div>
             )}
@@ -700,8 +923,12 @@ function ApplicantDossierCard({
 export function ApplicantsView({
   applicants,
   requirementsProfile,
+  vacancies,
+  vacancyLinks,
   isLoading,
   onSaveRequirements,
+  onLinkVacancy,
+  onUnlinkVacancy,
   onSelectApplicant,
   onSelectDocument,
   onDeleteApplicant,
@@ -794,10 +1021,10 @@ export function ApplicantsView({
           <button
             type="button"
             onClick={() => setShowProfileForm((v) => !v)}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
+            className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-full border transition-colors whitespace-nowrap cursor-pointer ${
               requirementsProfile.activo
-                ? 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100'
-                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                ? 'bg-[#0B479D] text-white border-[#0B479D] hover:bg-[#093A82]'
+                : 'bg-white text-[#0B479D] border-[#0B479D] hover:bg-[#EEF4FC]'
             }`}
           >
             <SlidersHorizontal className="h-3.5 w-3.5" />
@@ -813,25 +1040,25 @@ export function ApplicantsView({
           <button
             type="button"
             onClick={onExportExcel}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors whitespace-nowrap cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-[#15803D] bg-white border border-[#16A34A] rounded-full hover:bg-[#F0FDF4] transition-colors whitespace-nowrap cursor-pointer"
           >
             <Download className="h-3.5 w-3.5" />
-            <span>Exportar Reporte Excel (.xlsx)</span>
+            <span>Exportar aspirantes</span>
           </button>
           <button
             type="button"
             onClick={onExportCsv}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-[#15803D] bg-white border border-[#16A34A] rounded-full hover:bg-[#F0FDF4] transition-colors whitespace-nowrap cursor-pointer"
           >
-            <span>CSV</span>
+            <span>Exportar CSV</span>
           </button>
         </div>
       </div>
 
       {/* Requirements Profile Configuration Panel */}
       {showProfileForm && (
-        <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
+        <section className="bg-white border border-[#E5EAF2] rounded-2xl p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#E5EAF2]">
             <div>
               <h2 className="text-sm font-semibold text-slate-900">
                 Perfil de Requisitos del Cargo
@@ -853,6 +1080,31 @@ export function ApplicantsView({
             )}
           </div>
 
+          {vacancies.length > 0 && (
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2 pb-2 border-b border-[#EEF2F7] text-xs">
+              <span className="font-medium text-slate-700 whitespace-nowrap">
+                Cargar requisitos desde vacante:
+              </span>
+              <select
+                defaultValue=""
+                onChange={(e) => {
+                  const chosen = vacancies.find((v) => v.id === e.target.value);
+                  if (chosen) {
+                    setDraftProfile(vacancyToRequirementsProfile(chosen));
+                  }
+                }}
+                className="flex-1 max-w-xl px-3 py-1.5 bg-[#F8FAFD] border border-[#D8E1EE] rounded-full text-slate-900 focus:bg-white focus:border-[#0B479D] focus:outline-none"
+              >
+                <option value="">Selecciona una necesidad del Excel/banco...</option>
+                {vacancies.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.codigo} — {v.titulo}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
             <label className="block">
               <span className="font-medium text-slate-700">Convocatoria</span>
@@ -863,7 +1115,7 @@ export function ApplicantsView({
                   setDraftProfile({ ...draftProfile, convocatoria: e.target.value })
                 }
                 placeholder="Ej. Administración Documental en el Entorno Laboral"
-                className="mt-1 w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:bg-white focus:border-blue-600 focus:outline-none"
+                className="mt-1 w-full px-3 py-2 bg-[#F8FAFD] border border-[#D8E1EE] rounded-xl text-slate-900 focus:bg-white focus:border-[#0B479D] focus:outline-none"
               />
             </label>
 
@@ -876,7 +1128,7 @@ export function ApplicantsView({
                   setDraftProfile({ ...draftProfile, nombreCargo: e.target.value })
                 }
                 placeholder="Ej. Instructor SENA / Psicólogo"
-                className="mt-1 w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:bg-white focus:border-blue-600 focus:outline-none"
+                className="mt-1 w-full px-3 py-2 bg-[#F8FAFD] border border-[#D8E1EE] rounded-xl text-slate-900 focus:bg-white focus:border-[#0B479D] focus:outline-none"
               />
             </label>
 
@@ -887,7 +1139,7 @@ export function ApplicantsView({
                 onChange={(e) =>
                   setDraftProfile({ ...draftProfile, nivelAcademicoMinimo: e.target.value })
                 }
-                className="mt-1 w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:bg-white focus:border-blue-600 focus:outline-none"
+                className="mt-1 w-full px-3 py-2 bg-[#F8FAFD] border border-[#D8E1EE] rounded-xl text-slate-900 focus:bg-white focus:border-[#0B479D] focus:outline-none"
               >
                 <option value="cualquiera">Cualquier nivel</option>
                 <option value="bachiller">Bachillerato</option>
@@ -911,7 +1163,7 @@ export function ApplicantsView({
                   setDraftProfile({ ...draftProfile, carrerasRequeridas: e.target.value })
                 }
                 placeholder="Ej. Psicología, Talento Humano, Administración"
-                className="mt-1 w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:bg-white focus:border-blue-600 focus:outline-none"
+                className="mt-1 w-full px-3 py-2 bg-[#F8FAFD] border border-[#D8E1EE] rounded-xl text-slate-900 focus:bg-white focus:border-[#0B479D] focus:outline-none"
               />
             </label>
 
@@ -930,7 +1182,7 @@ export function ApplicantsView({
                     experienciaMinimaAnos: Math.max(0, Number(e.target.value) || 0),
                   })
                 }
-                className="mt-1 w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-slate-900 font-mono tabular-nums focus:bg-white focus:border-blue-600 focus:outline-none"
+                className="mt-1 w-full px-3 py-2 bg-[#F8FAFD] border border-[#D8E1EE] rounded-xl text-slate-900 font-mono tabular-nums focus:bg-white focus:border-[#0B479D] focus:outline-none"
               />
             </label>
 
@@ -945,7 +1197,7 @@ export function ApplicantsView({
                   setDraftProfile({ ...draftProfile, palabrasClave: e.target.value })
                 }
                 placeholder="Ej. selección, clima laboral, bienestar, SST"
-                className="mt-1 w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:bg-white focus:border-blue-600 focus:outline-none"
+                className="mt-1 w-full px-3 py-2 bg-[#F8FAFD] border border-[#D8E1EE] rounded-xl text-slate-900 focus:bg-white focus:border-[#0B479D] focus:outline-none"
               />
             </label>
 
@@ -958,7 +1210,7 @@ export function ApplicantsView({
                     onChange={(e) =>
                       setDraftProfile({ ...draftProfile, requiereHojaDeVida: e.target.checked })
                     }
-                    className="rounded border-slate-300 text-blue-700"
+                    className="rounded border-slate-300 text-[#0B479D]"
                   />
                   <span>Exige Hoja de Vida</span>
                 </label>
@@ -969,7 +1221,7 @@ export function ApplicantsView({
                     onChange={(e) =>
                       setDraftProfile({ ...draftProfile, requiereCertAcademico: e.target.checked })
                     }
-                    className="rounded border-slate-300 text-blue-700"
+                    className="rounded border-slate-300 text-[#0B479D]"
                   />
                   <span>Exige Cert. Académico</span>
                 </label>
@@ -980,7 +1232,7 @@ export function ApplicantsView({
                     onChange={(e) =>
                       setDraftProfile({ ...draftProfile, requiereCertLaboral: e.target.checked })
                     }
-                    className="rounded border-slate-300 text-blue-700"
+                    className="rounded border-slate-300 text-[#0B479D]"
                   />
                   <span>Exige Cert. Laboral</span>
                 </label>
@@ -990,7 +1242,7 @@ export function ApplicantsView({
                 type="button"
                 disabled={isSavingProfile}
                 onClick={() => handleApplyProfile(true)}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-60 transition-colors whitespace-nowrap cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0B479D] rounded-full hover:bg-[#093A82] disabled:opacity-60 transition-colors whitespace-nowrap cursor-pointer"
               >
                 <FileCheck2 className="h-3.5 w-3.5" />
                 <span>{isSavingProfile ? 'Evaluando...' : 'Aplicar y Evaluar Aspirantes'}</span>
@@ -1000,43 +1252,10 @@ export function ApplicantsView({
         </section>
       )}
 
-      {/* Search, Sort & Compliance Filter toolbar */}
-      <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between bg-white p-3 border border-slate-200 rounded-xl">
-        <div className="flex flex-col sm:flex-row gap-2.5 flex-1">
-          <div className="relative flex-1 max-w-md">
-            <Search className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="search"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Buscar por nombre, documento, carrera, empresa o certificado..."
-              className="w-full pl-9 pr-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-blue-600"
-            />
-          </div>
-
-          <div className="inline-flex items-center gap-2 px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600 shrink-0">
-            <ArrowUpDown className="h-3.5 w-3.5 text-slate-400 shrink-0" />
-            <label htmlFor="sort-applicants" className="sr-only">
-              Ordenar aspirantes
-            </label>
-            <select
-              id="sort-applicants"
-              value={sortBy}
-              onChange={(e) => setSortBy(e.target.value as ApplicantSortKey)}
-              className="bg-transparent text-slate-800 font-medium focus:outline-none cursor-pointer"
-            >
-              <option value="nombre_asc">Ordenar: Nombre (A-Z)</option>
-              {requirementsProfile.activo && (
-                <option value="cumplimiento">Ordenar: Mayor cumplimiento de perfil</option>
-              )}
-              <option value="exp_desc">Ordenar: Mayor experiencia certificada</option>
-              <option value="docs_desc">Ordenar: Mayor número de documentos</option>
-            </select>
-          </div>
-        </div>
-
+      {/* Search, Sort & Compliance Filter toolbar matching reference screenshot */}
+      <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
         {requirementsProfile.activo ? (
-          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg self-start lg:self-auto overflow-x-auto">
+          <div className="flex flex-wrap items-center gap-2">
             {(
               [
                 { id: 'todos', label: 'Todos' },
@@ -1049,10 +1268,10 @@ export function ApplicantsView({
                 key={tab.id}
                 type="button"
                 onClick={() => setMatchFilter(tab.id)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`px-4 py-1.5 text-xs font-semibold rounded-full border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   matchFilter === tab.id
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
+                    ? 'bg-[#0B479D] border-[#0B479D] text-white'
+                    : 'bg-white border-[#0B479D] text-[#0B479D] hover:bg-[#EEF4FC]'
                 }`}
               >
                 {tab.label}
@@ -1060,22 +1279,56 @@ export function ApplicantsView({
             ))}
           </div>
         ) : (
-          <div className="text-xs text-slate-500 tabular-nums px-1">
-            {filtered.length} aspirante{filtered.length === 1 ? '' : 's'}
+          <div className="text-xs font-medium text-slate-500 tabular-nums">
+            {filtered.length} aspirante{filtered.length === 1 ? '' : 's'} registrado
+            {filtered.length === 1 ? '' : 's'}
           </div>
         )}
+
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+          <div className="relative sm:w-72">
+            <input
+              type="search"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Buscar aspirante..."
+              className="w-full pl-4 pr-10 py-2 text-sm bg-white border border-[#D8E1EE] rounded-full text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#0B479D]"
+            />
+            <Search className="h-4 w-4 text-slate-400 absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          </div>
+
+          <div className="inline-flex items-center gap-2 px-3.5 py-2 bg-white border border-[#D8E1EE] rounded-full text-xs text-slate-600 shrink-0">
+            <ArrowUpDown className="h-3.5 w-3.5 text-[#0B479D] shrink-0" />
+            <label htmlFor="sort-applicants" className="sr-only">
+              Ordenar aspirantes
+            </label>
+            <select
+              id="sort-applicants"
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as ApplicantSortKey)}
+              className="bg-transparent text-slate-800 font-medium focus:outline-none cursor-pointer"
+            >
+              <option value="nombre_asc">Ordenar: Nombre (A-Z)</option>
+              {requirementsProfile.activo && (
+                <option value="cumplimiento">Ordenar: Mayor cumplimiento</option>
+              )}
+              <option value="exp_desc">Ordenar: Mayor experiencia</option>
+              <option value="docs_desc">Ordenar: Más documentos</option>
+            </select>
+          </div>
+        </div>
       </div>
 
       {/* Ordered Applicant Dossier List */}
       {isLoading ? (
-        <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-3">
+        <div className="bg-white border border-[#E5EAF2] rounded-2xl p-6 space-y-3">
           {[1, 2, 3].map((row) => (
-            <div key={row} className="h-14 bg-slate-100 rounded animate-pulse" />
+            <div key={row} className="h-14 bg-slate-100 rounded-xl animate-pulse" />
           ))}
         </div>
       ) : applicants.length === 0 ? (
-        <div className="bg-white border border-slate-200 rounded-xl p-12 text-center">
-          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-lg bg-slate-100 text-slate-500 border border-slate-200">
+        <div className="bg-white border border-[#E5EAF2] rounded-2xl p-12 text-center">
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-[#EBF3FE] text-[#0B479D]">
             <FolderOpen className="h-5 w-5" />
           </div>
           <h2 className="mt-4 text-base font-semibold text-slate-900">
@@ -1088,14 +1341,14 @@ export function ApplicantsView({
           <button
             type="button"
             onClick={onNavigateToUpload}
-            className="mt-5 inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors cursor-pointer"
+            className="mt-5 inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-[#0B479D] rounded-full hover:bg-[#093A82] transition-colors cursor-pointer"
           >
             <Upload className="h-4 w-4" />
             <span>Ir a Carga de Documentos</span>
           </button>
         </div>
       ) : filtered.length === 0 ? (
-        <div className="bg-white border border-slate-200 rounded-xl p-10 text-center">
+        <div className="bg-white border border-[#E5EAF2] rounded-2xl p-10 text-center">
           <p className="text-sm font-medium text-slate-900">
             No se encontraron aspirantes con los filtros actuales
           </p>
@@ -1104,13 +1357,22 @@ export function ApplicantsView({
         <div className="space-y-3">
           {filtered.map((applicant) => {
             const isExpanded = expandedIds[applicant.id] ?? filtered.length === 1;
+            const linkedSet = new Set(
+              vacancyLinks
+                .filter((l) => l.applicantId === applicant.id)
+                .map((l) => l.vacancyId)
+            );
             return (
               <ApplicantDossierCard
                 key={applicant.id}
                 applicant={applicant}
                 isExpanded={isExpanded}
                 requirementsActive={requirementsProfile.activo}
+                vacancies={vacancies}
+                linkedVacancyIds={linkedSet}
                 onToggleExpand={() => toggleExpand(applicant.id, isExpanded)}
+                onLinkVacancy={onLinkVacancy}
+                onUnlinkVacancy={onUnlinkVacancy}
                 onSelectApplicant={onSelectApplicant}
                 onSelectDocument={onSelectDocument}
                 onDeleteApplicant={onDeleteApplicant}

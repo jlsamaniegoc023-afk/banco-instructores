@@ -131,3 +131,31 @@ export interface FailedDocumentRecord {
   itemId?: string;
 }
 
+export type VacancyStatus = 'activa' | 'cerrada' | 'borrador';
+
+export interface VacancyRecord {
+  id: string;
+  codigo: string;
+  titulo: string;
+  programa: string;
+  educacion: string;
+  experiencia: string;
+  estado: VacancyStatus;
+  tipoFormacion: string;
+  fechaPublicacion: string;
+  instructoresRequeridos: number;
+  numeroInscritos: number;
+  perfilesCumplenExcel: number;
+  tipoNecesidad: string;
+  origen: 'excel' | 'manual';
+  archivoOrigen?: string;
+  fechaCarga: string;
+}
+
+export interface VacancyApplicantLink {
+  vacancyId: string;
+  applicantId: string;
+  fechaVinculacion: string;
+  nota?: string;
+}
+

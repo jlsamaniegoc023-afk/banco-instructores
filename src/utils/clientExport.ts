@@ -5,6 +5,8 @@ import type {
   FailedDocumentRecord,
   ProfileMatchStatus,
   RequirementsProfile,
+  VacancyApplicantLink,
+  VacancyRecord,
 } from '../types/documents';
 import {
   categorizeApplicantDocuments,
@@ -17,6 +19,7 @@ import {
   isCompetencyStandardDocument,
   sumDurationsYMD,
 } from './dossierClassification';
+import { evaluateApplicantAgainstVacancy } from './vacancyUtils';
 
 const MATCH_LABELS: Record<ProfileMatchStatus, string> = {
   cumple: 'CUMPLE PERFIL',
@@ -66,29 +69,73 @@ export function downloadClientWorkbookXlsx(
   applicants: ApplicantProfile[],
   _documents: DocumentRecord[],
   requirementsProfile: RequirementsProfile,
-  failedDocuments: FailedDocumentRecord[]
+  failedDocuments: FailedDocumentRecord[],
+  vacancies: VacancyRecord[] = [],
+  vacancyLinks: VacancyApplicantLink[] = []
 ): void {
   const wb = XLSX.utils.book_new();
   const usedNames = new Set<string>();
+  const vacancyMap = new Map(vacancies.map((v) => [v.id, v]));
 
-  const summaryRows = applicants.map((a, idx) => ({
-    'No.': idx + 1,
-    Aspirante: a.nombreCompleto,
-    Identificacion: a.identificacion,
-    Profesion: a.profesionPrincipal,
-    'Nivel Academico Maximo': a.nivelAcademicoMaximo,
-    'Educacion Formal': a.documentosAcademicos,
-    'Experiencia Laboral': a.experienciaTotalEstimada,
-    'Evaluacion Perfil': MATCH_LABELS[a.evaluacionPerfil?.estado || 'sin_perfil'],
-    'Perfil Buscado': requirementsProfile.nombreCargo || 'Sin definir',
-    'Total Documentos': a.totalDocumentos,
-  }));
+  const summaryRows = applicants.map((a, idx) => {
+    const linkedVacancies = vacancyLinks
+      .filter((l) => l.applicantId === a.id)
+      .map((l) => vacancyMap.get(l.vacancyId))
+      .filter((v): v is VacancyRecord => Boolean(v))
+      .map((v) => `${v.codigo} - ${v.titulo}`);
+
+    return {
+      'No.': idx + 1,
+      Aspirante: a.nombreCompleto,
+      Identificacion: a.identificacion,
+      Profesion: a.profesionPrincipal,
+      'Nivel Academico Maximo': a.nivelAcademicoMaximo,
+      'Educacion Formal': a.documentosAcademicos,
+      'Experiencia Laboral': a.experienciaTotalEstimada,
+      'Vacantes Vinculadas': linkedVacancies.join(' | ') || 'Sin vincular',
+      'Evaluacion Perfil': MATCH_LABELS[a.evaluacionPerfil?.estado || 'sin_perfil'],
+      'Perfil Buscado': requirementsProfile.nombreCargo || 'Sin definir',
+      'Total Documentos': a.totalDocumentos,
+    };
+  });
 
   const summarySheet = XLSX.utils.json_to_sheet(
     summaryRows.length > 0 ? summaryRows : [{ Mensaje: 'Sin aspirantes registrados' }]
   );
   usedNames.add('resumen general');
   XLSX.utils.book_append_sheet(wb, summarySheet, 'Resumen General');
+
+  if (vacancies.length > 0) {
+    const applicantMap = new Map(applicants.map((a) => [a.id, a]));
+    const vacRows = vacancies.map((v) => {
+      const linked = vacancyLinks
+        .filter((l) => l.vacancyId === v.id)
+        .map((l) => applicantMap.get(l.applicantId))
+        .filter((a): a is ApplicantProfile => Boolean(a))
+        .map((a) => `${a.nombreCompleto} (${a.identificacion})`);
+      const compat = applicants.filter(
+        (a) => evaluateApplicantAgainstVacancy(a, v).estado === 'cumple'
+      ).length;
+      return {
+        CÓDIGO: v.codigo,
+        'TÍTULO DE LA NECESIDAD': v.titulo,
+        'NOMBRE DEL PROGRAMA': v.programa,
+        Educacion: v.educacion,
+        Experiencia: v.experiencia,
+        ESTADO: v.estado,
+        'TIPO DE FORMACIÓN': v.tipoFormacion,
+        'FECHA DE PUBLICACIÓN': v.fechaPublicacion,
+        'INSTRUCTORES REQUERIDOS': v.instructoresRequeridos,
+        'NÚMERO DE INSCRITOS': v.numeroInscritos,
+        'PERFILES QUE CUMPLEN': compat,
+        'TIPO DE NECESIDAD': v.tipoNecesidad,
+        'ASPIRANTES VINCULADOS': linked.join(' | '),
+      };
+    });
+    const vacSheet = XLSX.utils.json_to_sheet(vacRows);
+    usedNames.add('vacantes_banco');
+    XLSX.utils.book_append_sheet(wb, vacSheet, 'Vacantes_Banco');
+  }
 
   if (failedDocuments.length > 0) {
     const failedRows = failedDocuments.map((f, idx) => ({

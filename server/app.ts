@@ -7,20 +7,28 @@ import JSZip from 'jszip';
 import * as XLSX from 'xlsx';
 import {
   clearAllRecords,
+  clearAllVacancies,
   clearFailedDocuments,
   consolidateApplicants,
   deleteApplicantRecords,
   deleteDocumentRecord,
   deleteFailedDocumentRecord,
+  deleteVacancyRecord,
   getAllDocuments,
   getDocumentById,
   getDocumentFilePath,
   getFailedDocuments,
   getRequirementsProfile,
+  getVacancies,
+  getVacancyLinks,
+  linkApplicantToVacancy,
   saveDocumentRecord,
   saveFailedDocumentRecord,
   saveRequirementsProfile,
+  saveSingleVacancy,
+  unlinkApplicantFromVacancy,
   updateDocumentRecord,
+  upsertVacancies,
 } from './database.ts';
 import type {
   DocumentRecord,
@@ -28,6 +36,8 @@ import type {
   FailedDocumentRecord,
   ReaderMode,
   RequirementsProfile,
+  VacancyApplicantLink,
+  VacancyRecord,
 } from '../src/types/documents.ts';
 import {
   analyzeDocumentsChunkWithGemini,
@@ -387,6 +397,8 @@ export function createApiApp(): express.Express {
     const documents = getAllDocuments();
     const failedDocuments = getFailedDocuments();
     const requirementsProfile = getRequirementsProfile();
+    const vacancies = getVacancies();
+    const vacancyLinks = getVacancyLinks();
     const applicants = consolidateApplicants(documents, requirementsProfile);
     const stats = {
       totalAspirantes: applicants.length,
@@ -401,6 +413,8 @@ export function createApiApp(): express.Express {
       applicants,
       documents,
       failedDocuments,
+      vacancies,
+      vacancyLinks,
       stats,
       requirementsProfile,
       runtime: IS_VERCEL ? 'vercel' : 'node',
@@ -412,6 +426,64 @@ export function createApiApp(): express.Express {
     const documents = getAllDocuments();
     const applicants = consolidateApplicants(documents, updated);
     res.json({ requirementsProfile: updated, applicants });
+  });
+
+  app.post('/api/vacancies/bulk', (req, res) => {
+    const body = (req.body || {}) as { vacancies?: VacancyRecord[]; replaceAll?: boolean };
+    const list = Array.isArray(body.vacancies) ? body.vacancies : [];
+    const saved = upsertVacancies(list, Boolean(body.replaceAll));
+    res.json({ vacancies: saved, vacancyLinks: getVacancyLinks() });
+  });
+
+  app.post('/api/vacancies', (req, res) => {
+    const vacancy = req.body as VacancyRecord;
+    if (!vacancy || !vacancy.id || !vacancy.titulo) {
+      res.status(400).json({ error: 'Datos de vacante incompletos.' });
+      return;
+    }
+    const saved = saveSingleVacancy(vacancy);
+    res.json({ vacancies: saved });
+  });
+
+  app.delete('/api/vacancies/:id', (req, res) => {
+    const ok = deleteVacancyRecord(req.params.id);
+    if (!ok) {
+      res.status(404).json({ error: 'Vacante no encontrada.' });
+      return;
+    }
+    res.json({ ok: true, vacancies: getVacancies(), vacancyLinks: getVacancyLinks() });
+  });
+
+  app.delete('/api/vacancies', (_req, res) => {
+    clearAllVacancies();
+    res.json({ ok: true, vacancies: [], vacancyLinks: [] });
+  });
+
+  app.post('/api/vacancy-links', (req, res) => {
+    const { vacancyId, applicantId, nota } = (req.body || {}) as {
+      vacancyId?: string;
+      applicantId?: string;
+      nota?: string;
+    };
+    if (!vacancyId || !applicantId) {
+      res.status(400).json({ error: 'Faltan vacancyId o applicantId.' });
+      return;
+    }
+    const links = linkApplicantToVacancy(vacancyId, applicantId, nota);
+    res.json({ vacancyLinks: links });
+  });
+
+  app.delete('/api/vacancy-links', (req, res) => {
+    const { vacancyId, applicantId } = (req.body || {}) as {
+      vacancyId?: string;
+      applicantId?: string;
+    };
+    if (!vacancyId || !applicantId) {
+      res.status(400).json({ error: 'Faltan vacancyId o applicantId.' });
+      return;
+    }
+    const links = unlinkApplicantFromVacancy(vacancyId, applicantId);
+    res.json({ vacancyLinks: links });
   });
 
   // Unpack a .zip archive recursively and stage ALL PDFs & images on disk
@@ -1183,6 +1255,8 @@ export function createApiApp(): express.Express {
     documents: DocumentRecord[],
     failedDocuments: FailedDocumentRecord[],
     requirementsProfile: RequirementsProfile,
+    vacancies: VacancyRecord[],
+    vacancyLinks: VacancyApplicantLink[],
     res: express.Response
   ): Promise<void> {
     const applicants = consolidateApplicants(documents, requirementsProfile);
@@ -1190,7 +1264,9 @@ export function createApiApp(): express.Express {
       applicants,
       documents,
       requirementsProfile,
-      failedDocuments
+      failedDocuments,
+      vacancies,
+      vacancyLinks
     );
 
     res.setHeader(
@@ -1210,6 +1286,8 @@ export function createApiApp(): express.Express {
         getAllDocuments(),
         getFailedDocuments(),
         getRequirementsProfile(),
+        getVacancies(),
+        getVacancyLinks(),
         res
       );
     } catch (err: unknown) {
@@ -1224,14 +1302,25 @@ export function createApiApp(): express.Express {
         documents?: DocumentRecord[];
         failedDocuments?: FailedDocumentRecord[];
         requirementsProfile?: RequirementsProfile;
+        vacancies?: VacancyRecord[];
+        vacancyLinks?: VacancyApplicantLink[];
       };
       const documents = Array.isArray(body.documents) ? body.documents : getAllDocuments();
       const failedDocuments = Array.isArray(body.failedDocuments)
         ? body.failedDocuments
         : getFailedDocuments();
       const requirementsProfile = body.requirementsProfile ?? getRequirementsProfile();
+      const vacancies = Array.isArray(body.vacancies) ? body.vacancies : getVacancies();
+      const vacancyLinks = Array.isArray(body.vacancyLinks) ? body.vacancyLinks : getVacancyLinks();
 
-      await handleXlsxExport(documents, failedDocuments, requirementsProfile, res);
+      await handleXlsxExport(
+        documents,
+        failedDocuments,
+        requirementsProfile,
+        vacancies,
+        vacancyLinks,
+        res
+      );
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Error generando el archivo Excel.';
       res.status(500).json({ error: msg });

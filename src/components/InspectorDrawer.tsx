@@ -6,6 +6,7 @@ import {
   Copy,
   ExternalLink,
   FileText,
+  Link2,
   Pencil,
   Save,
   ShieldAlert,
@@ -17,12 +18,18 @@ import type {
   AuthenticityVerdict,
   DocumentCategory,
   DocumentRecord,
+  VacancyApplicantLink,
+  VacancyRecord,
 } from '../types/documents';
 import { StatusIndicator } from './StatusIndicator';
 
 interface InspectorDrawerProps {
   applicant: ApplicantProfile | null;
   document: DocumentRecord | null;
+  vacancies?: VacancyRecord[];
+  vacancyLinks?: VacancyApplicantLink[];
+  onLinkVacancy?: (vacancyId: string, applicantId: string) => Promise<void>;
+  onUnlinkVacancy?: (vacancyId: string, applicantId: string) => Promise<void>;
   onClose: () => void;
   onSelectDocument: (doc: DocumentRecord) => void;
   onSaveDocumentEdits: (id: string, updates: Partial<DocumentRecord>) => Promise<void>;
@@ -32,6 +39,10 @@ interface InspectorDrawerProps {
 export function InspectorDrawer({
   applicant,
   document,
+  vacancies = [],
+  vacancyLinks = [],
+  onLinkVacancy,
+  onUnlinkVacancy,
   onClose,
   onSelectDocument,
   onSaveDocumentEdits,
@@ -41,6 +52,7 @@ export function InspectorDrawer({
   const [isEditing, setIsEditing] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [copiedOcr, setCopiedOcr] = useState(false);
+  const [selectedVacancyId, setSelectedVacancyId] = useState('');
 
   // Editable form state
   const [formState, setFormState] = useState({
@@ -112,12 +124,12 @@ export function InspectorDrawer({
       onClick={onClose}
     >
       <aside
-        className="relative w-full max-w-2xl bg-white h-full border-l border-slate-200 flex flex-col overflow-hidden"
+        className="relative w-full max-w-2xl bg-white h-full border-l border-[#E5EAF2] flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
         aria-label="Panel de inspección documental"
       >
         {/* Top bar */}
-        <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-4 bg-white">
+        <div className="px-6 py-4 border-b border-[#E5EAF2] flex items-center justify-between gap-4 bg-white">
           <div className="min-w-0">
             <p className="text-xs font-medium text-slate-500">
               {applicant ? 'Ficha Consolidada del Aspirante' : 'Auditoría de Documento'}
@@ -130,7 +142,7 @@ export function InspectorDrawer({
             type="button"
             onClick={onClose}
             aria-label="Cerrar panel de inspección"
-            className="p-2 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
+            className="inline-flex h-9 w-9 items-center justify-center text-slate-500 hover:text-[#0B479D] border border-[#E5EAF2] hover:border-[#BBD0F0] hover:bg-[#EEF4FC] rounded-full transition-colors cursor-pointer"
           >
             <X className="h-4 w-4" />
           </button>
@@ -138,7 +150,7 @@ export function InspectorDrawer({
 
         {/* Applicant summary strip if applicant selected */}
         {applicant && (
-          <div className="px-6 py-3.5 bg-slate-50 border-b border-slate-200 space-y-3">
+          <div className="px-6 py-3.5 bg-[#F8FAFD] border-b border-[#E5EAF2] space-y-3">
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
               <div>
                 <span className="text-slate-500 block">Identificación</span>
@@ -166,7 +178,7 @@ export function InspectorDrawer({
             </div>
 
             {applicant.evaluacionPerfil && applicant.evaluacionPerfil.estado !== 'sin_perfil' && (
-              <div className="pt-2 border-t border-slate-200/80 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="pt-2 border-t border-[#E5EAF2] flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="text-slate-600">
                   <span className="font-medium text-slate-900">Verificación de Perfil: </span>
                   {applicant.evaluacionPerfil.observacionResumen}
@@ -174,7 +186,7 @@ export function InspectorDrawer({
                 <span
                   className={`font-semibold tabular-nums ${
                     applicant.evaluacionPerfil.estado === 'cumple'
-                      ? 'text-emerald-700'
+                      ? 'text-[#15803D]'
                       : applicant.evaluacionPerfil.estado === 'parcial'
                         ? 'text-amber-700'
                         : 'text-red-700'
@@ -191,7 +203,7 @@ export function InspectorDrawer({
             )}
 
             {applicant.documentos.length > 1 && (
-              <div className="pt-2 border-t border-slate-200/80">
+              <div className="pt-2 border-t border-[#E5EAF2]">
                 <p className="text-xs font-medium text-slate-500 mb-1.5">
                   Documentos vinculados ({applicant.documentos.length})
                 </p>
@@ -203,10 +215,10 @@ export function InspectorDrawer({
                         key={d.id}
                         type="button"
                         onClick={() => onSelectDocument(d)}
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-md border transition-colors cursor-pointer ${
+                        className={`inline-flex items-center gap-1.5 px-3 py-1 text-xs rounded-full border transition-colors cursor-pointer ${
                           selected
-                            ? 'bg-blue-700 text-white border-blue-700'
-                            : 'bg-white text-slate-700 border-slate-200 hover:border-slate-300'
+                            ? 'bg-[#0B479D] text-white border-[#0B479D]'
+                            : 'bg-white text-slate-700 border-[#D8E1EE] hover:border-[#0B479D] hover:text-[#0B479D]'
                         }`}
                       >
                         <FileText className="h-3 w-3 shrink-0" />
@@ -217,13 +229,91 @@ export function InspectorDrawer({
                 </div>
               </div>
             )}
+
+            {vacancies.length > 0 && (() => {
+              const linkedIds = new Set(
+                vacancyLinks
+                  .filter((l) => l.applicantId === applicant.id)
+                  .map((l) => l.vacancyId)
+              );
+              const linkedVacancies = vacancies.filter((v) => linkedIds.has(v.id));
+              const availableVacancies = vacancies.filter((v) => !linkedIds.has(v.id));
+
+              return (
+                <div className="pt-2 border-t border-[#E5EAF2] space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs font-medium text-slate-500">
+                      Vacantes vinculadas ({linkedVacancies.length})
+                    </p>
+                    {onLinkVacancy && availableVacancies.length > 0 && (
+                      <div className="flex items-center gap-1.5">
+                        <select
+                          value={selectedVacancyId}
+                          onChange={(e) => setSelectedVacancyId(e.target.value)}
+                          aria-label="Seleccionar vacante para vincular"
+                          className="max-w-[220px] px-2.5 py-1 text-xs border border-[#D8E1EE] rounded-full bg-white text-slate-700 focus:outline-none focus:border-[#0B479D]"
+                        >
+                          <option value="">Vincular a vacante...</option>
+                          {availableVacancies.map((v) => (
+                            <option key={v.id} value={v.id}>
+                              {v.codigo} — {v.titulo}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          disabled={!selectedVacancyId}
+                          onClick={async () => {
+                            if (!selectedVacancyId) return;
+                            await onLinkVacancy(selectedVacancyId, applicant.id);
+                            setSelectedVacancyId('');
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-white bg-[#0B479D] rounded-full hover:bg-[#093A82] disabled:opacity-45 cursor-pointer"
+                        >
+                          <Link2 className="h-3 w-3" />
+                          <span>Vincular</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {linkedVacancies.length > 0 ? (
+                    <div className="flex flex-wrap gap-1.5">
+                      {linkedVacancies.map((v) => (
+                        <span
+                          key={v.id}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-full bg-white border border-[#BBD0F0] text-[#0B479D]"
+                        >
+                          <span className="font-mono font-medium">{v.codigo}</span>
+                          <span className="max-w-[190px] truncate text-slate-700">{v.titulo}</span>
+                          {onUnlinkVacancy && (
+                            <button
+                              type="button"
+                              onClick={() => onUnlinkVacancy(v.id, applicant.id)}
+                              aria-label={`Desvincular de ${v.codigo}`}
+                              className="text-slate-400 hover:text-red-600 cursor-pointer"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          )}
+                        </span>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-slate-400">
+                      Este aspirante aún no está vinculado a ninguna vacante.
+                    </p>
+                  )}
+                </div>
+              );
+            })()}
           </div>
         )}
 
         {/* Active document tabs */}
         {activeDoc && (
           <>
-            <div className="px-6 pt-3 border-b border-slate-200 flex items-center justify-between gap-4 bg-white">
+            <div className="px-6 pt-3 border-b border-[#E5EAF2] flex items-center justify-between gap-4 bg-white">
               <div className="flex items-center gap-4 overflow-x-auto">
                 {(
                   [
@@ -239,7 +329,7 @@ export function InspectorDrawer({
                     onClick={() => setActiveTab(tab.id)}
                     className={`pb-2.5 text-xs font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       activeTab === tab.id
-                        ? 'border-blue-700 text-blue-700'
+                        ? 'border-[#0B479D] text-[#0B479D]'
                         : 'border-transparent text-slate-500 hover:text-slate-900'
                     }`}
                   >
@@ -278,7 +368,7 @@ export function InspectorDrawer({
                         <button
                           type="button"
                           onClick={() => setIsEditing(true)}
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 cursor-pointer"
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#0B479D] bg-white border border-[#BBD0F0] rounded-full hover:bg-[#EEF4FC] transition-colors cursor-pointer"
                         >
                           <Pencil className="h-3.5 w-3.5" />
                           <span>Editar datos</span>
@@ -288,7 +378,7 @@ export function InspectorDrawer({
                           <button
                             type="button"
                             onClick={() => setIsEditing(false)}
-                            className="px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+                            className="px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 rounded-full cursor-pointer"
                           >
                             Cancelar
                           </button>
@@ -296,7 +386,7 @@ export function InspectorDrawer({
                             type="button"
                             disabled={isSaving}
                             onClick={handleSave}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-700 rounded-md hover:bg-blue-800 disabled:opacity-60 cursor-pointer"
+                            className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-medium text-white bg-[#0B479D] rounded-full hover:bg-[#093A82] disabled:opacity-60 transition-colors cursor-pointer"
                           >
                             <Save className="h-3.5 w-3.5" />
                             <span>{isSaving ? 'Guardando...' : 'Guardar'}</span>
@@ -318,7 +408,7 @@ export function InspectorDrawer({
                               categoria: e.target.value as DocumentCategory,
                             })
                           }
-                          className="mt-1 w-full px-3 py-2 border border-slate-200 rounded-lg bg-white text-slate-900"
+                          className="mt-1 w-full px-3 py-2 border border-[#D8E1EE] rounded-lg bg-white text-slate-900 focus:outline-none focus:border-[#0B479D]"
                         >
                           <option value="hoja_de_vida">Hoja de Vida / CV</option>
                           <option value="academico">Certificado Académico</option>
@@ -337,7 +427,7 @@ export function InspectorDrawer({
                               veredicto: e.target.value as AuthenticityVerdict,
                             })
                           }
-                          className="mt-1 w-full px-3 py-2 border border-slate-200 rounded-lg bg-white text-slate-900"
+                          className="mt-1 w-full px-3 py-2 border border-[#D8E1EE] rounded-lg bg-white text-slate-900 focus:outline-none focus:border-[#0B479D]"
                         >
                           <option value="autentico">Auténtico</option>
                           <option value="revision">Revisión Requerida</option>
@@ -353,7 +443,7 @@ export function InspectorDrawer({
                           onChange={(e) =>
                             setFormState({ ...formState, aspiranteNombre: e.target.value })
                           }
-                          className="mt-1 w-full px-3 py-2 border border-slate-200 rounded-lg text-slate-900"
+                          className="mt-1 w-full px-3 py-2 border border-[#D8E1EE] rounded-lg text-slate-900 focus:outline-none focus:border-[#0B479D]"
                         />
                       </label>
 
@@ -368,7 +458,7 @@ export function InspectorDrawer({
                               aspiranteIdentificacion: e.target.value,
                             })
                           }
-                          className="mt-1 w-full px-3 py-2 border border-slate-200 rounded-lg text-slate-900 font-mono"
+                          className="mt-1 w-full px-3 py-2 border border-[#D8E1EE] rounded-lg text-slate-900 font-mono focus:outline-none focus:border-[#0B479D]"
                         />
                       </label>
 
@@ -382,7 +472,7 @@ export function InspectorDrawer({
                           onChange={(e) =>
                             setFormState({ ...formState, institucionOEmpresa: e.target.value })
                           }
-                          className="mt-1 w-full px-3 py-2 border border-slate-200 rounded-lg text-slate-900"
+                          className="mt-1 w-full px-3 py-2 border border-[#D8E1EE] rounded-lg text-slate-900 focus:outline-none focus:border-[#0B479D]"
                         />
                       </label>
 
@@ -394,7 +484,7 @@ export function InspectorDrawer({
                           onChange={(e) =>
                             setFormState({ ...formState, tituloOCargo: e.target.value })
                           }
-                          className="mt-1 w-full px-3 py-2 border border-slate-200 rounded-lg text-slate-900"
+                          className="mt-1 w-full px-3 py-2 border border-[#D8E1EE] rounded-lg text-slate-900 focus:outline-none focus:border-[#0B479D]"
                         />
                       </label>
 
@@ -406,7 +496,7 @@ export function InspectorDrawer({
                           onChange={(e) =>
                             setFormState({ ...formState, carreraOProfesion: e.target.value })
                           }
-                          className="mt-1 w-full px-3 py-2 border border-slate-200 rounded-lg text-slate-900"
+                          className="mt-1 w-full px-3 py-2 border border-[#D8E1EE] rounded-lg text-slate-900 focus:outline-none focus:border-[#0B479D]"
                         />
                       </label>
 
@@ -418,7 +508,7 @@ export function InspectorDrawer({
                           onChange={(e) =>
                             setFormState({ ...formState, fechaEmision: e.target.value })
                           }
-                          className="mt-1 w-full px-3 py-2 border border-slate-200 rounded-lg text-slate-900 font-mono"
+                          className="mt-1 w-full px-3 py-2 border border-[#D8E1EE] rounded-lg text-slate-900 font-mono focus:outline-none focus:border-[#0B479D]"
                         />
                       </label>
 
@@ -430,7 +520,7 @@ export function InspectorDrawer({
                           onChange={(e) =>
                             setFormState({ ...formState, duracionTexto: e.target.value })
                           }
-                          className="mt-1 w-full px-3 py-2 border border-slate-200 rounded-lg text-slate-900"
+                          className="mt-1 w-full px-3 py-2 border border-[#D8E1EE] rounded-lg text-slate-900 focus:outline-none focus:border-[#0B479D]"
                         />
                       </label>
 
@@ -442,7 +532,7 @@ export function InspectorDrawer({
                           onChange={(e) =>
                             setFormState({ ...formState, fechaInicio: e.target.value })
                           }
-                          className="mt-1 w-full px-3 py-2 border border-slate-200 rounded-lg text-slate-900 font-mono"
+                          className="mt-1 w-full px-3 py-2 border border-[#D8E1EE] rounded-lg text-slate-900 font-mono focus:outline-none focus:border-[#0B479D]"
                         />
                       </label>
 
@@ -454,7 +544,7 @@ export function InspectorDrawer({
                           onChange={(e) =>
                             setFormState({ ...formState, fechaFin: e.target.value })
                           }
-                          className="mt-1 w-full px-3 py-2 border border-slate-200 rounded-lg text-slate-900 font-mono"
+                          className="mt-1 w-full px-3 py-2 border border-[#D8E1EE] rounded-lg text-slate-900 font-mono focus:outline-none focus:border-[#0B479D]"
                         />
                       </label>
 
@@ -466,7 +556,7 @@ export function InspectorDrawer({
                           onChange={(e) =>
                             setFormState({ ...formState, folioORegistro: e.target.value })
                           }
-                          className="mt-1 w-full px-3 py-2 border border-slate-200 rounded-lg text-slate-900 font-mono"
+                          className="mt-1 w-full px-3 py-2 border border-[#D8E1EE] rounded-lg text-slate-900 font-mono focus:outline-none focus:border-[#0B479D]"
                         />
                       </label>
 
@@ -478,12 +568,12 @@ export function InspectorDrawer({
                           onChange={(e) =>
                             setFormState({ ...formState, firmanteOCargoEmisor: e.target.value })
                           }
-                          className="mt-1 w-full px-3 py-2 border border-slate-200 rounded-lg text-slate-900"
+                          className="mt-1 w-full px-3 py-2 border border-[#D8E1EE] rounded-lg text-slate-900 focus:outline-none focus:border-[#0B479D]"
                         />
                       </label>
                     </div>
                   ) : (
-                    <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-4 text-sm border border-slate-200 rounded-xl p-4 bg-slate-50/40">
+                    <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-4 text-sm border border-[#E5EAF2] rounded-2xl p-4 bg-[#F8FAFD]">
                       <div>
                         <dt className="text-xs text-slate-500">Tipo de Documento</dt>
                         <dd className="mt-0.5 font-medium text-slate-900">
@@ -574,7 +664,7 @@ export function InspectorDrawer({
 
               {activeTab === 'forense' && (
                 <div className="space-y-5">
-                  <div className="p-4 border border-slate-200 rounded-xl bg-slate-50/50 space-y-2">
+                  <div className="p-4 border border-[#E5EAF2] rounded-2xl bg-[#F8FAFD] space-y-2">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-xs font-medium text-slate-500">Dictamen Forense OCR</span>
                       <StatusIndicator
@@ -589,7 +679,7 @@ export function InspectorDrawer({
                   </div>
 
                   {activeDoc.anomaliasDetectadas.length > 0 && (
-                    <div className="p-4 border border-red-200 bg-red-50/60 rounded-xl space-y-2">
+                    <div className="p-4 border border-red-200 bg-red-50/60 rounded-2xl space-y-2">
                       <h3 className="text-xs font-semibold text-red-900">
                         Anomalías o Alertas Detectadas
                       </h3>
@@ -605,7 +695,7 @@ export function InspectorDrawer({
                     <h3 className="text-xs font-semibold text-slate-700 mb-2.5">
                       Matriz de Verificación Documental
                     </h3>
-                    <div className="divide-y divide-slate-200 border border-slate-200 rounded-xl bg-white">
+                    <div className="divide-y divide-[#EEF2F7] border border-[#E5EAF2] rounded-2xl bg-white">
                       {activeDoc.senalesVerificadas.map((signal, idx) => {
                         const Icon =
                           signal.estado === 'valido'
@@ -649,14 +739,14 @@ export function InspectorDrawer({
                         href={fileUrl}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-700 hover:text-blue-900"
+                        className="inline-flex items-center gap-1.5 text-xs font-medium text-[#0B479D] hover:text-[#093A82]"
                       >
                         <span>Abrir archivo completo</span>
                         <ExternalLink className="h-3.5 w-3.5" />
                       </a>
                     </div>
 
-                    <div className="border border-slate-200 rounded-xl overflow-hidden bg-slate-100">
+                    <div className="border border-[#E5EAF2] rounded-2xl overflow-hidden bg-[#F4F7FB]">
                       {activeDoc.mimeType === 'application/pdf' ? (
                         <iframe
                           src={fileUrl}
@@ -684,11 +774,11 @@ export function InspectorDrawer({
                     <button
                       type="button"
                       onClick={handleCopyOcr}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#0B479D] bg-white border border-[#BBD0F0] rounded-full hover:bg-[#EEF4FC] transition-colors cursor-pointer"
                     >
                       {copiedOcr ? (
                         <>
-                          <Check className="h-3.5 w-3.5 text-emerald-600" />
+                          <Check className="h-3.5 w-3.5 text-[#15803D]" />
                           <span>Copiado</span>
                         </>
                       ) : (
@@ -699,7 +789,7 @@ export function InspectorDrawer({
                       )}
                     </button>
                   </div>
-                  <pre className="p-4 bg-slate-900 text-slate-100 rounded-xl text-xs font-mono whitespace-pre-wrap leading-relaxed overflow-x-auto max-h-[500px]">
+                  <pre className="p-4 bg-slate-900 text-slate-100 rounded-2xl text-xs font-mono whitespace-pre-wrap leading-relaxed overflow-x-auto max-h-[500px]">
                     {activeDoc.textoOcrExtraido || 'Sin texto OCR disponible.'}
                   </pre>
                 </div>
@@ -707,7 +797,7 @@ export function InspectorDrawer({
             </div>
 
             {/* Footer actions */}
-            <div className="px-6 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-between">
+            <div className="px-6 py-3.5 border-t border-[#E5EAF2] bg-[#F8FAFD] flex items-center justify-between">
               <span className="text-xs text-slate-500 font-mono tabular-nums">
                 Procesado: {new Date(activeDoc.fechaProcesamiento).toLocaleString('es-ES')}
               </span>
@@ -716,7 +806,7 @@ export function InspectorDrawer({
                 onClick={async () => {
                   await onDeleteDocument(activeDoc.id);
                 }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 rounded-md transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 rounded-full transition-colors cursor-pointer"
               >
                 <Trash2 className="h-3.5 w-3.5" />
                 <span>Eliminar este soporte</span>

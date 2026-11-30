@@ -110,7 +110,7 @@ export function UnreadableReportView({
               <button
                 type="button"
                 onClick={onExportExcel}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors whitespace-nowrap cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-[#15803D] bg-white border border-[#16A34A] rounded-full hover:bg-[#F0FDF4] transition-colors whitespace-nowrap cursor-pointer"
               >
                 <Download className="h-3.5 w-3.5" />
                 <span>Exportar Excel (.xlsx)</span>
@@ -118,7 +118,7 @@ export function UnreadableReportView({
               <button
                 type="button"
                 onClick={onClearAll}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-red-50 hover:text-red-700 transition-colors whitespace-nowrap cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-[#D8E1EE] rounded-full hover:bg-red-50 hover:text-red-700 hover:border-red-200 transition-colors whitespace-nowrap cursor-pointer"
               >
                 <Trash2 className="h-3.5 w-3.5" />
                 <span>Limpiar informe</span>
@@ -129,7 +129,7 @@ export function UnreadableReportView({
       </div>
 
       {/* Summary Bar */}
-      <div className="bg-white border border-slate-200 rounded-xl px-5 py-3.5 flex flex-wrap items-center gap-x-6 gap-y-2 text-xs text-slate-600">
+      <div className="bg-white border border-[#E5EAF2] rounded-2xl px-5 py-3.5 flex flex-wrap items-center gap-x-6 gap-y-2 text-xs text-slate-600">
         <div>
           <span className="text-slate-500">Total no leídos: </span>
           <span className="font-mono font-semibold text-slate-900 tabular-nums">
@@ -175,19 +175,19 @@ export function UnreadableReportView({
       </div>
 
       {/* Search & Reason Filter */}
-      <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between bg-white p-3 border border-slate-200 rounded-xl">
+      <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between bg-white p-3.5 border border-[#E5EAF2] rounded-2xl">
         <div className="relative flex-1 max-w-md">
-          <Search className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <Search className="h-4 w-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             type="search"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Buscar por paquete ZIP, nombre de archivo o motivo..."
-            className="w-full pl-9 pr-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-blue-600"
+            className="w-full pl-10 pr-4 py-2 text-sm bg-white border border-[#D8E1EE] rounded-full text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#0B479D]"
           />
         </div>
 
-        <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg self-start lg:self-auto overflow-x-auto">
+        <div className="flex flex-wrap items-center gap-2 self-start lg:self-auto">
           {(
             [
               { id: 'todos', label: `Todos (${counts.total})` },
@@ -207,10 +207,10 @@ export function UnreadableReportView({
               key={tab.id}
               type="button"
               onClick={() => setReasonFilter(tab.id)}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`px-3.5 py-1.5 text-xs font-medium rounded-full transition-colors whitespace-nowrap shrink-0 cursor-pointer border ${
                 reasonFilter === tab.id
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
+                  ? 'bg-[#0B479D] border-[#0B479D] text-white'
+                  : 'bg-white border-[#0B479D] text-[#0B479D] hover:bg-[#EEF4FC]'
               }`}
             >
               {tab.label}
@@ -220,8 +220,8 @@ export function UnreadableReportView({
       </div>
 
       {failedDocuments.length === 0 ? (
-        <div className="bg-white border border-slate-200 rounded-xl p-12 text-center">
-          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200">
+        <div className="bg-white border border-[#E5EAF2] rounded-2xl p-12 text-center">
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-[#DCFCE7] text-[#15803D] border border-[#BBF7D0]">
             <CheckCircle2 className="h-5 w-5" />
           </div>
           <h2 className="mt-4 text-base font-semibold text-slate-900">
@@ -234,24 +234,24 @@ export function UnreadableReportView({
           <button
             type="button"
             onClick={onNavigateToUpload}
-            className="mt-5 inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors cursor-pointer"
+            className="mt-5 inline-flex items-center gap-2 px-5 py-2.5 text-sm font-medium text-white bg-[#0B479D] rounded-full hover:bg-[#093A82] transition-colors cursor-pointer"
           >
             <Upload className="h-4 w-4" />
             <span>Ir a Carga de Documentos</span>
           </button>
         </div>
       ) : filtered.length === 0 ? (
-        <div className="bg-white border border-slate-200 rounded-xl p-10 text-center">
+        <div className="bg-white border border-[#E5EAF2] rounded-2xl p-10 text-center">
           <p className="text-sm font-medium text-slate-900">
             No hay registros que coincidan con el filtro actual
           </p>
         </div>
       ) : (
-        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="bg-white border border-[#E5EAF2] rounded-2xl overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
+                <tr className="border-b border-[#E5EAF2] bg-[#F8FAFD] text-xs font-medium text-slate-500">
                   <th className="py-3 px-4 w-10 text-right">#</th>
                   <th className="py-3 px-4">Paquete ZIP / Origen</th>
                   <th className="py-3 px-4">Archivo / Ruta Interna</th>
@@ -262,11 +262,11 @@ export function UnreadableReportView({
                   <th className="py-3 px-4 text-right">Acciones</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100 text-xs">
+              <tbody className="divide-y divide-[#EEF2F7] text-xs">
                 {filtered.map((item, idx) => {
                   const canRetry = Boolean(item.batchId && item.itemId);
                   return (
-                    <tr key={item.id} className="hover:bg-slate-50/80 transition-colors">
+                    <tr key={item.id} className="hover:bg-[#F8FAFD] transition-colors">
                       <td className="py-3 px-4 text-right font-mono text-slate-400 tabular-nums">
                         {idx + 1}
                       </td>
@@ -304,13 +304,13 @@ export function UnreadableReportView({
                         {new Date(item.fechaIntento).toLocaleString('es-ES')}
                       </td>
                       <td className="py-3 px-4 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1">
+                        <div className="inline-flex items-center gap-1.5">
                           {canRetry && (
                             <button
                               type="button"
                               disabled={isRetrying}
                               onClick={() => onRetryItem(item)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 font-medium text-blue-700 hover:bg-blue-50 rounded-md transition-colors disabled:opacity-50 cursor-pointer"
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 font-medium text-[#0B479D] border border-[#BBD0F0] hover:bg-[#EEF4FC] rounded-full transition-colors disabled:opacity-50 cursor-pointer"
                             >
                               <RotateCcw className="h-3 w-3" />
                               <span>Reintentar</span>
@@ -320,7 +320,7 @@ export function UnreadableReportView({
                             type="button"
                             onClick={() => onDeleteItem(item.id)}
                             aria-label={`Descartar ${item.archivoOrigen}`}
-                            className="p-1.5 text-slate-400 hover:text-red-700 hover:bg-red-50 rounded-md transition-colors cursor-pointer"
+                            className="inline-flex h-8 w-8 items-center justify-center text-slate-400 border border-[#E5EAF2] hover:text-red-700 hover:bg-red-50 hover:border-red-200 rounded-full transition-colors cursor-pointer"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </button>

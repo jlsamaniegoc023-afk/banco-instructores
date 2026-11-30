@@ -6,6 +6,8 @@ import type {
   DocumentRecord,
   FailedDocumentRecord,
   RequirementsProfile,
+  VacancyApplicantLink,
+  VacancyRecord,
 } from '../src/types/documents.ts';
 import {
   computeApplicantKey,
@@ -37,6 +39,8 @@ interface PersistedDatabase {
   documents: DocumentRecord[];
   failedDocuments?: FailedDocumentRecord[];
   requirementsProfile?: RequirementsProfile;
+  vacancies?: VacancyRecord[];
+  vacancyLinks?: VacancyApplicantLink[];
 }
 
 function ensureDirectories(): void {
@@ -55,6 +59,8 @@ function readDb(): PersistedDatabase {
       documents: [],
       failedDocuments: [],
       requirementsProfile: DEFAULT_REQUIREMENTS_PROFILE,
+      vacancies: [],
+      vacancyLinks: [],
     };
   }
   try {
@@ -68,6 +74,8 @@ function readDb(): PersistedDatabase {
       requirementsProfile: parsed.requirementsProfile
         ? { ...DEFAULT_REQUIREMENTS_PROFILE, ...parsed.requirementsProfile }
         : DEFAULT_REQUIREMENTS_PROFILE,
+      vacancies: Array.isArray(parsed.vacancies) ? parsed.vacancies : [],
+      vacancyLinks: Array.isArray(parsed.vacancyLinks) ? parsed.vacancyLinks : [],
     };
     if (dedupedDocs.length < rawDocs.length) {
       writeDb(dbState);
@@ -78,6 +86,8 @@ function readDb(): PersistedDatabase {
       documents: [],
       failedDocuments: [],
       requirementsProfile: DEFAULT_REQUIREMENTS_PROFILE,
+      vacancies: [],
+      vacancyLinks: [],
     };
   }
 }
@@ -247,6 +257,7 @@ export function deleteApplicantRecords(applicantId: string): number {
   writeDb({
     ...db,
     documents: db.documents.filter((d) => d.applicantId !== applicantId),
+    vacancyLinks: (db.vacancyLinks ?? []).filter((l) => l.applicantId !== applicantId),
   });
   return toDelete.length;
 }
@@ -257,6 +268,8 @@ export function clearAllRecords(): void {
     documents: [],
     failedDocuments: [],
     requirementsProfile: db.requirementsProfile,
+    vacancies: db.vacancies ?? [],
+    vacancyLinks: [],
   });
   ensureDirectories();
   const files = fs.readdirSync(UPLOADS_DIR);
@@ -312,3 +325,104 @@ export function clearFailedDocuments(): void {
   db.failedDocuments = [];
   writeDb(db);
 }
+
+export function getVacancies(): VacancyRecord[] {
+  return readDb().vacancies ?? [];
+}
+
+export function upsertVacancies(
+  incoming: VacancyRecord[],
+  replaceAll = false
+): VacancyRecord[] {
+  const db = readDb();
+  if (replaceAll) {
+    const validIds = new Set(incoming.map((v) => v.id));
+    db.vacancies = incoming;
+    db.vacancyLinks = (db.vacancyLinks ?? []).filter((l) => validIds.has(l.vacancyId));
+    writeDb(db);
+    return incoming;
+  }
+
+  const next = [...(db.vacancies ?? [])];
+  for (const vac of incoming) {
+    const idx = next.findIndex(
+      (existing) =>
+        existing.id === vac.id ||
+        normalizeKey(existing.codigo) === normalizeKey(vac.codigo)
+    );
+    if (idx !== -1) {
+      next[idx] = { ...vac, id: next[idx].id };
+    } else {
+      next.push(vac);
+    }
+  }
+  db.vacancies = next;
+  writeDb(db);
+  return next;
+}
+
+export function saveSingleVacancy(vacancy: VacancyRecord): VacancyRecord[] {
+  return upsertVacancies([vacancy], false);
+}
+
+export function deleteVacancyRecord(id: string): boolean {
+  const db = readDb();
+  const current = db.vacancies ?? [];
+  const next = current.filter((v) => v.id !== id);
+  if (next.length === current.length) return false;
+  db.vacancies = next;
+  db.vacancyLinks = (db.vacancyLinks ?? []).filter((l) => l.vacancyId !== id);
+  writeDb(db);
+  return true;
+}
+
+export function clearAllVacancies(): void {
+  const db = readDb();
+  db.vacancies = [];
+  db.vacancyLinks = [];
+  writeDb(db);
+}
+
+export function getVacancyLinks(): VacancyApplicantLink[] {
+  return readDb().vacancyLinks ?? [];
+}
+
+export function linkApplicantToVacancy(
+  vacancyId: string,
+  applicantId: string,
+  nota?: string
+): VacancyApplicantLink[] {
+  const db = readDb();
+  const links = [...(db.vacancyLinks ?? [])];
+  const existsIdx = links.findIndex(
+    (l) => l.vacancyId === vacancyId && l.applicantId === applicantId
+  );
+  const entry: VacancyApplicantLink = {
+    vacancyId,
+    applicantId,
+    fechaVinculacion: new Date().toISOString(),
+    nota,
+  };
+  if (existsIdx !== -1) {
+    links[existsIdx] = entry;
+  } else {
+    links.push(entry);
+  }
+  db.vacancyLinks = links;
+  writeDb(db);
+  return links;
+}
+
+export function unlinkApplicantFromVacancy(
+  vacancyId: string,
+  applicantId: string
+): VacancyApplicantLink[] {
+  const db = readDb();
+  const links = (db.vacancyLinks ?? []).filter(
+    (l) => !(l.vacancyId === vacancyId && l.applicantId === applicantId)
+  );
+  db.vacancyLinks = links;
+  writeDb(db);
+  return links;
+}
+

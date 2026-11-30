@@ -2,6 +2,8 @@ import type {
   DocumentRecord,
   FailedDocumentRecord,
   RequirementsProfile,
+  VacancyApplicantLink,
+  VacancyRecord,
 } from '../types/documents';
 import { DEFAULT_REQUIREMENTS_PROFILE } from './applicantConsolidation';
 
@@ -19,6 +21,8 @@ export interface ClientDbSnapshot {
   failedDocuments: FailedDocumentRecord[];
   requirementsProfile: RequirementsProfile;
   pendingSyncIds: string[];
+  vacancies: VacancyRecord[];
+  vacancyLinks: VacancyApplicantLink[];
 }
 
 let openDbPromise: Promise<IDBDatabase | null> | null = null;
@@ -129,14 +133,22 @@ function readLegacyLocalStorage(): Partial<ClientDbSnapshot> {
 }
 
 export async function loadClientDbState(): Promise<ClientDbSnapshot> {
-  const [docs, failed, profile, pendingSyncIds] = await Promise.all([
+  const [docs, failed, profile, pendingSyncIds, vacancies, vacancyLinks] = await Promise.all([
     idbGet<DocumentRecord[]>(STORE_KV, 'documents'),
     idbGet<FailedDocumentRecord[]>(STORE_KV, 'failedDocuments'),
     idbGet<RequirementsProfile>(STORE_KV, 'requirementsProfile'),
     idbGet<string[]>(STORE_KV, 'pendingSyncIds'),
+    idbGet<VacancyRecord[]>(STORE_KV, 'vacancies'),
+    idbGet<VacancyApplicantLink[]>(STORE_KV, 'vacancyLinks'),
   ]);
 
-  if (docs !== undefined || failed !== undefined || profile !== undefined) {
+  if (
+    docs !== undefined ||
+    failed !== undefined ||
+    profile !== undefined ||
+    vacancies !== undefined ||
+    vacancyLinks !== undefined
+  ) {
     return {
       documents: Array.isArray(docs) ? docs : [],
       failedDocuments: Array.isArray(failed) ? failed : [],
@@ -144,6 +156,8 @@ export async function loadClientDbState(): Promise<ClientDbSnapshot> {
         ? { ...DEFAULT_REQUIREMENTS_PROFILE, ...profile }
         : DEFAULT_REQUIREMENTS_PROFILE,
       pendingSyncIds: Array.isArray(pendingSyncIds) ? pendingSyncIds : [],
+      vacancies: Array.isArray(vacancies) ? vacancies : [],
+      vacancyLinks: Array.isArray(vacancyLinks) ? vacancyLinks : [],
     };
   }
 
@@ -154,6 +168,8 @@ export async function loadClientDbState(): Promise<ClientDbSnapshot> {
     failedDocuments: legacy.failedDocuments ?? [],
     requirementsProfile: legacy.requirementsProfile ?? DEFAULT_REQUIREMENTS_PROFILE,
     pendingSyncIds: [],
+    vacancies: [],
+    vacancyLinks: [],
   };
   if (snapshot.documents.length > 0 || snapshot.failedDocuments.length > 0) {
     await saveClientDbState(snapshot);
@@ -175,6 +191,12 @@ export async function saveClientDbState(snapshot: Partial<ClientDbSnapshot>): Pr
   }
   if (snapshot.pendingSyncIds !== undefined) {
     tasks.push(idbSet(STORE_KV, 'pendingSyncIds', snapshot.pendingSyncIds));
+  }
+  if (snapshot.vacancies !== undefined) {
+    tasks.push(idbSet(STORE_KV, 'vacancies', snapshot.vacancies));
+  }
+  if (snapshot.vacancyLinks !== undefined) {
+    tasks.push(idbSet(STORE_KV, 'vacancyLinks', snapshot.vacancyLinks));
   }
   await Promise.all(tasks);
 }

@@ -5,7 +5,10 @@ import type {
   FailedDocumentRecord,
   ProfileMatchStatus,
   RequirementsProfile,
+  VacancyApplicantLink,
+  VacancyRecord,
 } from '../src/types/documents.ts';
+import { evaluateApplicantAgainstVacancy } from '../src/utils/vacancyUtils.ts';
 import {
   categorizeApplicantDocuments,
   classifyLaborExperience,
@@ -217,11 +220,90 @@ export async function buildApplicantsWorkbookBuffer(
   applicants: ApplicantProfile[],
   _documents: DocumentRecord[],
   requirementsProfile?: RequirementsProfile,
-  failedDocuments: FailedDocumentRecord[] = []
+  failedDocuments: FailedDocumentRecord[] = [],
+  vacancies: VacancyRecord[] = [],
+  vacancyLinks: VacancyApplicantLink[] = []
 ): Promise<Buffer> {
   const wb = new ExcelJS.Workbook();
   wb.creator = 'Base de Aspirantes Banco de Instructores';
   wb.created = new Date();
+
+  const usedSheetNames = new Set<string>();
+
+  if (vacancies.length > 0) {
+    const vacSheet = wb.addWorksheet('Vacantes_Banco');
+    usedSheetNames.add('vacantes_banco');
+    const vacHeaders = [
+      'CÓDIGO',
+      'TÍTULO DE LA NECESIDAD',
+      'NOMBRE DEL PROGRAMA',
+      'Educacion',
+      'Experiencia',
+      'ESTADO',
+      'TIPO DE FORMACIÓN',
+      'FECHA DE PUBLICACIÓN',
+      'INSTRUCTORES REQUERIDOS',
+      'NÚMERO DE INSCRITOS',
+      'PERFILES QUE CUMPLEN',
+      'TIPO DE NECESIDAD',
+      'ASPIRANTES VINCULADOS',
+    ];
+    const vacWidths = [16, 36, 32, 26, 20, 12, 28, 22, 14, 14, 14, 18, 42];
+    vacWidths.forEach((w, i) => {
+      vacSheet.getColumn(i + 1).width = w;
+    });
+    const headerRow = vacSheet.getRow(1);
+    headerRow.height = 24;
+    vacHeaders.forEach((h, i) => {
+      const cell = headerRow.getCell(i + 1);
+      cell.value = h;
+      styleCell(cell, {
+        bold: true,
+        size: 10,
+        color: 'FFFFFFFF',
+        fill: 'FF0B479D',
+        align: 'center',
+      });
+    });
+
+    const applicantMap = new Map(applicants.map((a) => [a.id, a]));
+    vacancies.forEach((v, rIdx) => {
+      const linked = vacancyLinks
+        .filter((l) => l.vacancyId === v.id)
+        .map((l) => applicantMap.get(l.applicantId))
+        .filter((a): a is ApplicantProfile => Boolean(a));
+      const compatCount = applicants.filter(
+        (a) => evaluateApplicantAgainstVacancy(a, v).estado === 'cumple'
+      ).length;
+
+      const rowVals = [
+        v.codigo,
+        v.titulo,
+        v.programa,
+        v.educacion || '',
+        v.experiencia || '',
+        v.estado,
+        v.tipoFormacion,
+        v.fechaPublicacion,
+        String(v.instructoresRequeridos),
+        String(v.numeroInscritos),
+        String(compatCount),
+        v.tipoNecesidad,
+        linked.map((a) => `${a.nombreCompleto} (${a.identificacion})`).join(' | '),
+      ];
+      const row = vacSheet.getRow(rIdx + 2);
+      rowVals.forEach((val, cIdx) => {
+        const cell = row.getCell(cIdx + 1);
+        cell.value = val;
+        styleCell(cell, {
+          size: 9.5,
+          align: cIdx >= 8 && cIdx <= 10 ? 'center' : 'left',
+        });
+      });
+      row.height = estimateRowHeight(rowVals, vacWidths, 20);
+    });
+    vacSheet.views = [{ state: 'frozen', ySplit: 1 }];
+  }
 
   if (applicants.length === 0) {
     const ws = wb.addWorksheet('Sin_Aspirantes');
@@ -230,8 +312,6 @@ export async function buildApplicantsWorkbookBuffer(
     const out = await wb.xlsx.writeBuffer();
     return Buffer.from(out);
   }
-
-  const usedSheetNames = new Set<string>();
 
   // 30 columns across the 7 requested matrix sections:
   // A-D (1-4):   EDUCACIÓN FORMAL (Estudios, Título, Institución, Fecha)
@@ -342,12 +422,23 @@ export async function buildApplicantsWorkbookBuffer(
       c.criterio.toLowerCase().includes('experiencia')
     );
 
+    const linkedVacancies = vacancyLinks
+      .filter((l) => l.applicantId === applicant.id)
+      .map((l) => vacancies.find((v) => v.id === l.vacancyId))
+      .filter((v): v is VacancyRecord => Boolean(v));
+
+    const linkedVacanciesText = linkedVacancies
+      .map((v) => `${v.codigo} - ${v.titulo}`)
+      .join(' | ');
+
     const convocatoriaText =
+      linkedVacanciesText ||
       cleanText(requirementsProfile?.convocatoria) ||
       cleanText(requirementsProfile?.nombreCargo) ||
       'Convocatoria General / Sin especificar';
     const perfilText =
       cleanText(requirementsProfile?.nombreCargo) ||
+      linkedVacancies[0]?.titulo ||
       cleanText(applicant.profesionPrincipal, 'Sin definir');
 
     const calificacionText = isProfileActive && evalPerfil
