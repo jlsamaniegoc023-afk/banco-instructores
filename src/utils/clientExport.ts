@@ -3,6 +3,8 @@ import type {
   ApplicantProfile,
   DocumentRecord,
   FailedDocumentRecord,
+  PostuladoAreaRecord,
+  PostuladoRegistro,
   ProfileMatchStatus,
   RequirementsProfile,
   VacancyApplicantLink,
@@ -19,6 +21,7 @@ import {
   isCompetencyStandardDocument,
   sumDurationsYMD,
 } from './dossierClassification';
+import { formatShortDateCo, matchAreaToVacanciesAndApplicants } from './postuladosUtils';
 import { evaluateApplicantAgainstVacancy } from './vacancyUtils';
 
 const MATCH_LABELS: Record<ProfileMatchStatus, string> = {
@@ -71,7 +74,9 @@ export function downloadClientWorkbookXlsx(
   requirementsProfile: RequirementsProfile,
   failedDocuments: FailedDocumentRecord[],
   vacancies: VacancyRecord[] = [],
-  vacancyLinks: VacancyApplicantLink[] = []
+  vacancyLinks: VacancyApplicantLink[] = [],
+  postulados: PostuladoAreaRecord[] = [],
+  postuladosRegistros: PostuladoRegistro[] = []
 ): void {
   const wb = XLSX.utils.book_new();
   const usedNames = new Set<string>();
@@ -135,6 +140,58 @@ export function downloadClientWorkbookXlsx(
     const vacSheet = XLSX.utils.json_to_sheet(vacRows);
     usedNames.add('vacantes_banco');
     XLSX.utils.book_append_sheet(wb, vacSheet, 'Vacantes_Banco');
+  }
+
+  if (postuladosRegistros.length > 0) {
+    const regRows = postuladosRegistros.map((r) => ({
+      'Id Inscripción': r.idInscripcion,
+      'Código Contratación': r.codigoContratacion,
+      Programa: r.programa,
+      'Competencia Laboral': r.competenciaLaboral,
+      'Nivel Educación': r.nivelEducacion,
+      'Tipo de Formación': r.tipoFormacion,
+      Identificación: r.identificacion,
+      Nombre: r.nombre,
+      Correo: r.correo,
+      Celular: r.celular,
+      Departamento: r.departamento,
+      Municipio: r.municipio,
+      Estado: r.estado,
+      'Fecha Inscripción': formatShortDateCo(r.fechaCreacion),
+    }));
+    const regSheet = XLSX.utils.json_to_sheet(regRows);
+    usedNames.add('aspirantes_postulados');
+    XLSX.utils.book_append_sheet(wb, regSheet, 'Aspirantes_Postulados');
+  } else if (postulados.length > 0) {
+    const totalInscritos = postulados.reduce((acc, p) => acc + p.numeroInscritos, 0);
+    const postRows = postulados.map((p) => {
+      const { matchedVacancies, matchedApplicants } = matchAreaToVacanciesAndApplicants(
+        p.etiqueta,
+        vacancies,
+        applicants
+      );
+      return {
+        'Etiquetas de fila': p.etiqueta,
+        'Suma de NÚMERO DE INSCRITOS': p.numeroInscritos,
+        'Participación (%)':
+          totalInscritos > 0 ? `${((p.numeroInscritos / totalInscritos) * 100).toFixed(1)}%` : '0.0%',
+        'Vacantes Relacionadas': matchedVacancies.length,
+        'Aspirantes en Banco': matchedApplicants.length,
+        Origen:
+          p.origen === 'drive' ? 'Google Drive' : p.origen === 'excel' ? 'Excel manual' : 'Manual',
+      };
+    });
+    postRows.push({
+      'Etiquetas de fila': 'Total general',
+      'Suma de NÚMERO DE INSCRITOS': totalInscritos,
+      'Participación (%)': '100.0%',
+      'Vacantes Relacionadas': vacancies.length,
+      'Aspirantes en Banco': applicants.length,
+      Origen: '',
+    });
+    const postSheet = XLSX.utils.json_to_sheet(postRows);
+    usedNames.add('postulados_areas');
+    XLSX.utils.book_append_sheet(wb, postSheet, 'Postulados_Areas');
   }
 
   if (failedDocuments.length > 0) {

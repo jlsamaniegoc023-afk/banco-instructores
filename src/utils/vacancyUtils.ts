@@ -3,11 +3,21 @@ import type {
   ApplicantProfile,
   ProfileEvaluation,
   RequirementsProfile,
+  VacanciesSyncMeta,
   VacancyApplicantLink,
   VacancyRecord,
   VacancyStatus,
 } from '../types/documents.ts';
 import { evaluateApplicantAgainstProfile, normalizeKey } from './applicantConsolidation.ts';
+
+export const DEFAULT_VACANCIES_DRIVE_URL =
+  'https://drive.google.com/drive/folders/1Wm01DTEA_ZxySgTcYmlQbzUmTbuQ_lku?usp=sharing';
+export const DEFAULT_VACANCIES_DRIVE_FOLDER_ID = '1Wm01DTEA_ZxySgTcYmlQbzUmTbuQ_lku';
+
+export const DEFAULT_VACANCIES_SYNC_META: VacanciesSyncMeta = {
+  driveFolderId: DEFAULT_VACANCIES_DRIVE_FOLDER_ID,
+  source: 'drive',
+};
 
 const STOP_WORDS = new Set([
   'instructor',
@@ -119,14 +129,29 @@ export function formatVacancyDate(raw?: string): string {
   }
 }
 
+export function formatModalidadContratacion(raw?: string): string {
+  const clean = cleanCellString(raw);
+  if (!clean) return 'Prestación de servicios por período fijo';
+  const n = normalizeKey(clean);
+  if (n === 'termino fijo' || n === 'termino_fijo') {
+    return 'Prestación de servicios por período fijo';
+  }
+  return clean;
+}
+
 type ColumnFieldKey =
   | 'codigo'
   | 'titulo'
   | 'programa'
+  | 'competencia'
+  | 'divulgacion'
   | 'educacion'
   | 'experiencia'
   | 'estado'
   | 'tipoFormacion'
+  | 'modalidadContratacion'
+  | 'municipioCobertura'
+  | 'departamentoCobertura'
   | 'fechaPublicacion'
   | 'instructoresRequeridos'
   | 'numeroInscritos'
@@ -153,6 +178,12 @@ function mapHeaderToField(rawHeader: string): ColumnFieldKey | null {
   if (h.includes('nombre del programa') || h === 'programa' || h.includes('programa formacion')) {
     return 'programa';
   }
+  if (h === 'competencia' || h.includes('competencia laboral')) {
+    return 'competencia';
+  }
+  if (h === 'divulgacion' || h.includes('convocatoria')) {
+    return 'divulgacion';
+  }
   if (
     h === 'educacion' ||
     h.includes('formacion academica') ||
@@ -167,6 +198,15 @@ function mapHeaderToField(rawHeader: string): ColumnFieldKey | null {
   }
   if (h === 'estado' || h.includes('estado necesidad') || h.includes('estado vacante')) {
     return 'estado';
+  }
+  if (h.includes('modalidad de contratacion') || h.includes('modalidad contratacion')) {
+    return 'modalidadContratacion';
+  }
+  if (h.includes('municipio de cobertura') || h === 'municipio cobertura') {
+    return 'municipioCobertura';
+  }
+  if (h.includes('departamento de cobertura') || h === 'departamento cobertura') {
+    return 'departamentoCobertura';
   }
   if (h.includes('tipo de formacion') || h.includes('tipo formacion') || h === 'modalidad') {
     return 'tipoFormacion';
@@ -205,7 +245,8 @@ export function makeVacancyId(codigo: string, fallbackIndex: number): string {
 
 export function parseVacanciesFromExcelBuffer(
   buffer: ArrayBuffer,
-  fileName: string
+  fileName: string,
+  origen: 'drive' | 'excel' = 'excel'
 ): { vacancies: VacancyRecord[]; warnings: string[] } {
   const wb = XLSX.read(buffer, { type: 'array', cellDates: true });
   const warnings: string[] = [];
@@ -291,17 +332,22 @@ export function parseVacanciesFromExcelBuffer(
         codigo,
         titulo,
         programa,
+        competencia: cleanCellString(recordFields.competencia) || undefined,
+        divulgacion: cleanCellString(recordFields.divulgacion) || undefined,
         educacion: cleanCellString(recordFields.educacion),
         experiencia: cleanCellString(recordFields.experiencia),
         estado: normalizeVacancyStatus(cleanCellString(recordFields.estado) || 'activa'),
         tipoFormacion:
           cleanCellString(recordFields.tipoFormacion) || 'Formación para el trabajo - Presencial',
+        modalidadContratacion: cleanCellString(recordFields.modalidadContratacion) || undefined,
+        municipioCobertura: cleanCellString(recordFields.municipioCobertura) || undefined,
+        departamentoCobertura: cleanCellString(recordFields.departamentoCobertura) || undefined,
         fechaPublicacion: parseExcelDate(recordFields.fechaPublicacion),
         instructoresRequeridos: parseNonNegativeInt(recordFields.instructoresRequeridos, 1),
         numeroInscritos: parseNonNegativeInt(recordFields.numeroInscritos, 0),
         perfilesCumplenExcel: parseNonNegativeInt(recordFields.perfilesCumplenExcel, 0),
         tipoNecesidad: cleanCellString(recordFields.tipoNecesidad) || 'General',
-        origen: 'excel',
+        origen,
         archivoOrigen: fileName,
         fechaCarga: new Date().toISOString(),
       });
@@ -356,7 +402,7 @@ function inferExperienceYearsFromText(text: string): number {
 }
 
 export function extractVacancyKeywords(vacancy: VacancyRecord): string[] {
-  const raw = `${vacancy.programa} ${vacancy.titulo} ${vacancy.educacion}`;
+  const raw = `${vacancy.programa} ${vacancy.titulo} ${vacancy.competencia || ''} ${vacancy.educacion}`;
   const tokens = normalizeKey(raw)
     .split(' ')
     .filter((w) => w.length >= 3 && !STOP_WORDS.has(w) && !/^\d+$/.test(w));
@@ -538,10 +584,15 @@ export function downloadVacanciesExcelExport(
       CÓDIGO: v.codigo,
       'TÍTULO DE LA NECESIDAD': v.titulo,
       'NOMBRE DEL PROGRAMA': v.programa,
+      COMPETENCIA: v.competencia || '',
+      DIVULGACIÓN: v.divulgacion || '',
       Educacion: v.educacion,
       Experiencia: v.experiencia,
       ESTADO: v.estado,
       'TIPO DE FORMACIÓN': v.tipoFormacion,
+      'MODALIDAD DE CONTRATACIÓN': formatModalidadContratacion(v.modalidadContratacion),
+      'MUNICIPIO DE COBERTURA': v.municipioCobertura || '',
+      'DEPARTAMENTO DE COBERTURA': v.departamentoCobertura || '',
       'FECHA DE PUBLICACIÓN': v.fechaPublicacion,
       'INSTRUCTORES REQUERIDOS': v.instructoresRequeridos,
       'NÚMERO DE INSCRITOS': v.numeroInscritos,

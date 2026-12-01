@@ -3,33 +3,42 @@ import {
   AlertTriangle,
   ArrowUpDown,
   BookOpen,
+  Building2,
   Calendar,
   CheckCircle2,
   Download,
+  ExternalLink,
   Eye,
   FileSpreadsheet,
+  GraduationCap,
   Link2,
-  Pencil,
+  MapPin,
   Plus,
+  RefreshCw,
   Search,
-  SlidersHorizontal,
   Trash2,
   Unlink,
   Upload,
   UserCheck,
   UserPlus,
+  Users,
   X,
 } from 'lucide-react';
 import type {
   ApplicantProfile,
+  PostuladoRegistro,
+  VacanciesSyncMeta,
   VacancyApplicantLink,
   VacancyRecord,
   VacancyStatus,
 } from '../types/documents';
+import { extractCoreId, normalizeKey } from '../utils/applicantConsolidation';
+import { isSafeHttpUrl } from '../utils/postuladosUtils';
 import {
   downloadVacanciesExcelExport,
   downloadVacanciesTemplateXlsx,
   evaluateApplicantAgainstVacancy,
+  formatModalidadContratacion,
   formatVacancyDate,
   makeVacancyId,
   parseVacanciesFromExcelBuffer,
@@ -37,15 +46,16 @@ import {
 
 interface VacanciesViewProps {
   vacancies: VacancyRecord[];
+  vacanciesMeta?: VacanciesSyncMeta;
   applicants: ApplicantProfile[];
+  postuladosRegistros: PostuladoRegistro[];
   vacancyLinks: VacancyApplicantLink[];
   onImportVacancies: (vacancies: VacancyRecord[], replaceAll: boolean) => Promise<void>;
+  onRefreshSync?: () => Promise<void>;
   onSaveVacancy: (vacancy: VacancyRecord) => Promise<void>;
-  onDeleteVacancy: (id: string) => Promise<void>;
   onClearVacancies: () => Promise<void>;
   onLinkApplicant: (vacancyId: string, applicantId: string) => Promise<void>;
   onUnlinkApplicant: (vacancyId: string, applicantId: string) => Promise<void>;
-  onEvaluateBankWithVacancy: (vacancy: VacancyRecord) => Promise<void>;
   onSelectApplicant: (applicant: ApplicantProfile) => void;
 }
 
@@ -112,25 +122,27 @@ function StatusDotLabel({ estado }: { estado: VacancyStatus }) {
 
 export function VacanciesView({
   vacancies,
+  vacanciesMeta,
   applicants,
+  postuladosRegistros,
   vacancyLinks,
   onImportVacancies,
+  onRefreshSync,
   onSaveVacancy,
-  onDeleteVacancy,
   onClearVacancies,
   onLinkApplicant,
   onUnlinkApplicant,
-  onEvaluateBankWithVacancy,
   onSelectApplicant,
 }: VacanciesViewProps) {
   const [filterTab, setFilterTab] = useState<VacancyFilterTab>('todos');
   const [search, setSearch] = useState('');
   const [sortBy, setSortBy] = useState<VacancySortKey>('codigo');
 
-  const [showExcelPanel, setShowExcelPanel] = useState(vacancies.length === 0);
+  const [showExcelPanel, setShowExcelPanel] = useState(false);
   const [replaceOnImport, setReplaceOnImport] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [importFeedback, setImportFeedback] = useState<{
     type: 'success' | 'error';
     message: string;
@@ -155,6 +167,27 @@ export function VacanciesView({
     return map;
   }, [vacancyLinks]);
 
+  const postuladosByVacancyCode = useMemo(() => {
+    const map = new Map<string, PostuladoRegistro[]>();
+    for (const reg of postuladosRegistros) {
+      const key = normalizeKey(reg.codigoContratacion);
+      if (!key) continue;
+      const arr = map.get(key) ?? [];
+      arr.push(reg);
+      map.set(key, arr);
+    }
+    return map;
+  }, [postuladosRegistros]);
+
+  const applicantByCoreId = useMemo(() => {
+    const map = new Map<string, ApplicantProfile>();
+    for (const a of applicants) {
+      const cid = extractCoreId(a.identificacion);
+      if (cid) map.set(cid, a);
+    }
+    return map;
+  }, [applicants]);
+
   const applicantEvaluations = useMemo(() => {
     const map = new Map<
       string,
@@ -178,9 +211,13 @@ export function VacanciesView({
       activa: vacancies.filter((v) => v.estado === 'activa').length,
       cerrada: vacancies.filter((v) => v.estado === 'cerrada').length,
       borrador: vacancies.filter((v) => v.estado === 'borrador').length,
-      vinculadas: vacancies.filter((v) => (linksByVacancy.get(v.id)?.length ?? 0) > 0).length,
+      vinculadas: vacancies.filter(
+        (v) =>
+          (postuladosByVacancyCode.get(normalizeKey(v.codigo))?.length ?? 0) > 0 ||
+          (linksByVacancy.get(v.id)?.length ?? 0) > 0
+      ).length,
     };
-  }, [vacancies, linksByVacancy]);
+  }, [vacancies, linksByVacancy, postuladosByVacancyCode]);
 
   const filteredVacancies = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -188,13 +225,19 @@ export function VacanciesView({
       if (filterTab === 'activa' || filterTab === 'cerrada' || filterTab === 'borrador') {
         if (v.estado !== filterTab) return false;
       } else if (filterTab === 'vinculadas') {
-        if ((linksByVacancy.get(v.id)?.length ?? 0) === 0) return false;
+        const hasPosts = (postuladosByVacancyCode.get(normalizeKey(v.codigo))?.length ?? 0) > 0;
+        const hasLinks = (linksByVacancy.get(v.id)?.length ?? 0) > 0;
+        if (!hasPosts && !hasLinks) return false;
       }
       if (!q) return true;
       return (
         v.codigo.toLowerCase().includes(q) ||
         v.titulo.toLowerCase().includes(q) ||
         v.programa.toLowerCase().includes(q) ||
+        (v.competencia || '').toLowerCase().includes(q) ||
+        (v.divulgacion || '').toLowerCase().includes(q) ||
+        (v.municipioCobertura || '').toLowerCase().includes(q) ||
+        (v.departamentoCobertura || '').toLowerCase().includes(q) ||
         v.educacion.toLowerCase().includes(q) ||
         v.experiencia.toLowerCase().includes(q) ||
         v.tipoNecesidad.toLowerCase().includes(q)
@@ -206,7 +249,13 @@ export function VacanciesView({
         return b.fechaPublicacion.localeCompare(a.fechaPublicacion);
       }
       if (sortBy === 'vinculados_desc') {
-        return (linksByVacancy.get(b.id)?.length ?? 0) - (linksByVacancy.get(a.id)?.length ?? 0);
+        const aCount =
+          (postuladosByVacancyCode.get(normalizeKey(a.codigo))?.length ?? 0) +
+          (linksByVacancy.get(a.id)?.length ?? 0);
+        const bCount =
+          (postuladosByVacancyCode.get(normalizeKey(b.codigo))?.length ?? 0) +
+          (linksByVacancy.get(b.id)?.length ?? 0);
+        return bCount - aCount;
       }
       if (sortBy === 'cumplen_desc') {
         const aComp =
@@ -219,7 +268,15 @@ export function VacanciesView({
       }
       return a.codigo.localeCompare(b.codigo, 'es', { numeric: true, sensitivity: 'base' });
     });
-  }, [vacancies, filterTab, search, sortBy, linksByVacancy, applicantEvaluations]);
+  }, [
+    vacancies,
+    filterTab,
+    search,
+    sortBy,
+    linksByVacancy,
+    postuladosByVacancyCode,
+    applicantEvaluations,
+  ]);
 
   const processExcelFile = async (file: File) => {
     setImportFeedback(null);
@@ -263,25 +320,6 @@ export function VacanciesView({
     setShowManualForm(true);
   };
 
-  const handleOpenEdit = (v: VacancyRecord) => {
-    setDraft({
-      id: v.id,
-      codigo: v.codigo,
-      titulo: v.titulo,
-      programa: v.programa,
-      educacion: v.educacion,
-      experiencia: v.experiencia,
-      estado: v.estado,
-      tipoFormacion: v.tipoFormacion,
-      fechaPublicacion: v.fechaPublicacion.slice(0, 10),
-      instructoresRequeridos: v.instructoresRequeridos,
-      numeroInscritos: v.numeroInscritos,
-      perfilesCumplenExcel: v.perfilesCumplenExcel,
-      tipoNecesidad: v.tipoNecesidad,
-    });
-    setShowManualForm(true);
-  };
-
   const handleSaveDraft = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanTitle = draft.titulo.trim() || (draft.programa ? `Instructor - ${draft.programa}` : '');
@@ -322,6 +360,16 @@ export function VacanciesView({
     }
   };
 
+  const handleManualSyncRefresh = async () => {
+    if (!onRefreshSync) return;
+    setIsRefreshing(true);
+    try {
+      await onRefreshSync();
+    } finally {
+      setIsRefreshing(false);
+    }
+  };
+
   return (
     <div className="space-y-5">
       {/* Page Title & Actions */}
@@ -331,12 +379,29 @@ export function VacanciesView({
             Necesidades y Vacantes del Banco
           </h1>
           <p className="mt-1 text-sm text-slate-600">
-            Sube las vacantes por medio de un archivo Excel o créalas manualmente para relacionarlas
-            con los aspirantes del banco.
+            Listado actualizado de necesidades de contratación para relacionarlas y evaluarlas con
+            los aspirantes del banco.
+            {vacanciesMeta?.driveFileName && (
+              <span className="ml-2 text-xs text-slate-400 font-mono">
+                · {vacanciesMeta.driveFileName}
+              </span>
+            )}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {onRefreshSync && (
+            <button
+              type="button"
+              onClick={() => void handleManualSyncRefresh()}
+              disabled={isRefreshing}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-[#0B479D] bg-white border border-[#BBD0F0] rounded-full hover:bg-[#EEF4FC] disabled:opacity-60 transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+              <span>{isRefreshing ? 'Actualizando...' : 'Actualizar'}</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={handleOpenCreate}
@@ -352,7 +417,7 @@ export function VacanciesView({
             className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-[#0B479D] bg-white border border-[#0B479D] rounded-full hover:bg-[#EEF4FC] transition-colors whitespace-nowrap cursor-pointer"
           >
             <FileSpreadsheet className="h-3.5 w-3.5" />
-            <span>{showExcelPanel ? 'Ocultar carga Excel' : 'Subir Excel de vacantes'}</span>
+            <span>{showExcelPanel ? 'Ocultar carga manual' : 'Subir Excel manual'}</span>
           </button>
 
           <button
@@ -660,7 +725,7 @@ export function VacanciesView({
               { id: 'activa', label: `Activas (${tabCounts.activa})` },
               { id: 'cerrada', label: `Cerradas (${tabCounts.cerrada})` },
               { id: 'borrador', label: `Borrador (${tabCounts.borrador})` },
-              { id: 'vinculadas', label: `Con aspirantes (${tabCounts.vinculadas})` },
+              { id: 'vinculadas', label: `Con postulados (${tabCounts.vinculadas})` },
             ] as const
           ).map((tab) => (
             <button
@@ -750,8 +815,22 @@ export function VacanciesView({
             const evals = applicantEvaluations.get(vac.id) ?? [];
             const compatibleCount = evals.filter((e) => e.evalResult.estado === 'cumple').length;
             const isExpanded = expandedVacancyId === vac.id;
+            const postuladosForVacancy =
+              postuladosByVacancyCode.get(normalizeKey(vac.codigo)) ?? [];
 
             const pickerFilter = applicantPickerSearch.trim().toLowerCase();
+            const filteredPostuladosForVacancy = postuladosForVacancy.filter((reg) => {
+              if (!pickerFilter) return true;
+              return (
+                reg.nombre.toLowerCase().includes(pickerFilter) ||
+                reg.identificacion.toLowerCase().includes(pickerFilter) ||
+                reg.idInscripcion.toLowerCase().includes(pickerFilter) ||
+                reg.nivelEducacion.toLowerCase().includes(pickerFilter) ||
+                reg.municipio.toLowerCase().includes(pickerFilter) ||
+                reg.correo.toLowerCase().includes(pickerFilter)
+              );
+            });
+
             const unlinkedCandidates = evals.filter((item) => {
               if (linkedIds.has(item.applicant.id)) return false;
               if (!pickerFilter) return true;
@@ -763,6 +842,8 @@ export function VacanciesView({
             });
 
             const linkedItems = evals.filter((item) => linkedIds.has(item.applicant.id));
+            const displayInscritosCount =
+              postuladosForVacancy.length > 0 ? postuladosForVacancy.length : vac.numeroInscritos;
 
             return (
               <article
@@ -770,7 +851,10 @@ export function VacanciesView({
                 className="bg-white border border-[#E5EAF2] rounded-2xl overflow-hidden shadow-[0_1px_3px_rgba(15,23,42,0.03)]"
               >
                 <div
-                  onClick={() => setExpandedVacancyId(isExpanded ? null : vac.id)}
+                  onClick={() => {
+                    setExpandedVacancyId(isExpanded ? null : vac.id);
+                    setApplicantPickerSearch('');
+                  }}
                   className="px-5 py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 hover:bg-[#F8FAFD] transition-colors cursor-pointer"
                 >
                   <div className="min-w-0 flex-1 space-y-1.5">
@@ -798,26 +882,53 @@ export function VacanciesView({
                       {vac.titulo}
                     </h3>
 
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600">
-                      <span className="inline-flex items-center gap-1 font-medium text-[#0B479D]">
-                        <BookOpen className="h-3.5 w-3.5 shrink-0" />
-                        <span>{vac.programa}</span>
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-xs pt-0.5">
+                      {vac.divulgacion && (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#EEF4FC] text-[#0B479D] font-medium">
+                          <BookOpen className="h-3 w-3 shrink-0" />
+                          <span>{vac.divulgacion}</span>
+                        </span>
+                      )}
+                      <span className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-[#EEF4FC] text-[#0B479D] font-medium">
+                        {vac.tipoNecesidad || 'General'}
                       </span>
-                      <span className="text-slate-300" aria-hidden="true">
-                        ·
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#EEF4FC] text-[#0B479D] font-medium">
+                        <GraduationCap className="h-3 w-3 shrink-0" />
+                        <span>{vac.tipoFormacion}</span>
                       </span>
-                      <span>{vac.tipoNecesidad || 'General'}</span>
-                      <span className="text-slate-300" aria-hidden="true">
-                        ·
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#EEF4FC] text-[#0B479D] font-medium">
+                        <Building2 className="h-3 w-3 shrink-0" />
+                        <span>{formatModalidadContratacion(vac.modalidadContratacion)}</span>
                       </span>
-                      <span>{vac.tipoFormacion}</span>
-                      <span className="text-slate-300" aria-hidden="true">
-                        ·
-                      </span>
-                      <span className="inline-flex items-center gap-1 text-slate-500">
+                      {(vac.municipioCobertura || vac.departamentoCobertura) && (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#F1F5F9] text-slate-700 font-medium">
+                          <MapPin className="h-3 w-3 shrink-0 text-slate-500" />
+                          <span>
+                            Cobertura:{' '}
+                            {[vac.municipioCobertura, vac.departamentoCobertura]
+                              .filter(Boolean)
+                              .join(' — ')}
+                          </span>
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 pt-0.5">
+                      <span className="inline-flex items-center gap-1">
                         <Calendar className="h-3.5 w-3.5 shrink-0" />
                         <span>Publicada el {formatVacancyDate(vac.fechaPublicacion)}</span>
                       </span>
+                      {vac.competencia && (
+                        <>
+                          <span className="text-slate-300" aria-hidden="true">
+                            ·
+                          </span>
+                          <span>
+                            <strong className="font-medium text-slate-700">Competencia:</strong>{' '}
+                            {vac.competencia}
+                          </span>
+                        </>
+                      )}
                     </div>
 
                     {(vac.educacion || vac.experiencia) && (
@@ -843,7 +954,7 @@ export function VacanciesView({
                     )}
                   </div>
 
-                  {/* Right stats + circular actions */}
+                  {/* Right stats + view postulados action */}
                   <div className="flex flex-wrap items-center justify-between lg:justify-end gap-6 shrink-0">
                     <div className="flex items-center gap-6 text-xs">
                       <div>
@@ -856,7 +967,7 @@ export function VacanciesView({
                       </div>
                       <div>
                         <p className="font-mono font-semibold text-slate-900 tabular-nums text-sm">
-                          {vac.numeroInscritos}
+                          {displayInscritosCount}
                         </p>
                         <p className="text-slate-500 whitespace-nowrap">inscritos</p>
                         <p className="text-[11px] text-slate-500 whitespace-nowrap tabular-nums">
@@ -871,9 +982,12 @@ export function VacanciesView({
                     >
                       <button
                         type="button"
-                        onClick={() => setExpandedVacancyId(isExpanded ? null : vac.id)}
-                        title="Relacionar aspirantes con esta vacante"
-                        aria-label={`Relacionar aspirantes con ${vac.codigo}`}
+                        onClick={() => {
+                          setExpandedVacancyId(isExpanded ? null : vac.id);
+                          setApplicantPickerSearch('');
+                        }}
+                        title="Ver postulados inscritos en esta vacante"
+                        aria-label={`Ver postulados de ${vac.codigo}`}
                         className={`w-9 h-9 rounded-full border flex items-center justify-center transition-colors cursor-pointer ${
                           isExpanded
                             ? 'bg-[#0B479D] border-[#0B479D] text-white'
@@ -882,183 +996,252 @@ export function VacanciesView({
                       >
                         <Eye className="h-4 w-4" />
                       </button>
-
-                      <button
-                        type="button"
-                        onClick={() => void onEvaluateBankWithVacancy(vac)}
-                        title="Evaluar todo el banco contra esta vacante"
-                        aria-label={`Evaluar banco con ${vac.codigo}`}
-                        className="w-9 h-9 rounded-full border border-[#BBD0F0] bg-white text-[#0B479D] hover:bg-[#EEF4FC] flex items-center justify-center transition-colors cursor-pointer"
-                      >
-                        <SlidersHorizontal className="h-4 w-4" />
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => handleOpenEdit(vac)}
-                        title="Editar vacante"
-                        aria-label={`Editar ${vac.codigo}`}
-                        className="w-9 h-9 rounded-full border border-[#BBD0F0] bg-white text-[#0B479D] hover:bg-[#EEF4FC] flex items-center justify-center transition-colors cursor-pointer"
-                      >
-                        <Pencil className="h-4 w-4" />
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => void onDeleteVacancy(vac.id)}
-                        title="Eliminar vacante"
-                        aria-label={`Eliminar ${vac.codigo}`}
-                        className="w-9 h-9 rounded-full border border-[#E5EAF2] bg-white text-slate-400 hover:text-red-700 hover:border-red-200 hover:bg-red-50 flex items-center justify-center transition-colors cursor-pointer"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
                     </div>
                   </div>
                 </div>
 
-                {/* Expanded Panel: Link / View Applicants for this Vacancy */}
+                {/* Expanded Panel: Numbered Postulados from Drive + Bank Cross-Match */}
                 {isExpanded && (
                   <div className="border-t border-[#E5EAF2] bg-[#F8FAFD] p-5 space-y-4">
-                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                      {/* Left: Linked Applicants */}
-                      <div className="bg-white border border-[#E5EAF2] rounded-xl p-4 space-y-3">
-                        <div className="flex items-center justify-between gap-2">
-                          <h4 className="text-xs font-semibold text-slate-900 inline-flex items-center gap-1.5">
-                            <UserCheck className="h-3.5 w-3.5 text-[#0B479D]" />
-                            <span>Aspirantes Vinculados ({linkedItems.length})</span>
+                    {/* Primary Card: Registered Postulados from Drive Excel */}
+                    <div className="bg-white border border-[#E5EAF2] rounded-xl p-4 space-y-3">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <Users className="h-4 w-4 text-[#0B479D]" />
+                          <h4 className="text-xs font-semibold text-slate-900">
+                            Aspirantes Postulados ({postuladosForVacancy.length})
                           </h4>
-                          <button
-                            type="button"
-                            onClick={() => void onEvaluateBankWithVacancy(vac)}
-                            className="text-xs font-medium text-[#0B479D] hover:underline cursor-pointer"
-                          >
-                            Evaluar banco completo
-                          </button>
+                          <span className="text-[11px] font-mono text-slate-400">
+                            · {vac.codigo}
+                          </span>
                         </div>
 
-                        {linkedItems.length === 0 ? (
-                          <p className="text-xs text-slate-500 py-3">
-                            No hay aspirantes vinculados manualmente a {vac.codigo}. Usa el panel
-                            derecho para relacionar aspirantes compatibles.
-                          </p>
-                        ) : (
-                          <div className="divide-y divide-[#EEF2F7]">
-                            {linkedItems.map(({ applicant, evalResult }) => (
-                              <div
-                                key={applicant.id}
-                                className="py-2.5 flex items-center justify-between gap-3 text-xs"
-                              >
-                                <div className="min-w-0">
-                                  <button
-                                    type="button"
-                                    onClick={() => onSelectApplicant(applicant)}
-                                    className="font-semibold text-slate-900 hover:text-[#0B479D] truncate block text-left cursor-pointer"
-                                  >
-                                    {applicant.nombreCompleto}
-                                  </button>
-                                  <p className="text-slate-500 truncate">
-                                    ID: {applicant.identificacion} · {applicant.nivelAcademicoMaximo} ·{' '}
-                                    <span
-                                      className={`font-semibold tabular-nums ${
-                                        evalResult.estado === 'cumple'
-                                          ? 'text-[#15803D]'
-                                          : evalResult.estado === 'parcial'
-                                            ? 'text-amber-700'
-                                            : 'text-red-700'
-                                      }`}
-                                    >
-                                      {evalResult.puntaje}% afinidad
-                                    </span>
-                                  </p>
-                                </div>
-
-                                <button
-                                  type="button"
-                                  onClick={() => void onUnlinkApplicant(vac.id, applicant.id)}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-600 border border-[#D8E1EE] rounded-full hover:text-red-700 hover:bg-red-50 hover:border-red-200 transition-colors shrink-0 cursor-pointer"
-                                >
-                                  <Unlink className="h-3 w-3" />
-                                  <span>Desvincular</span>
-                                </button>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-
-                      {/* Right: Suggest & Link Applicants from Bank */}
-                      <div className="bg-white border border-[#E5EAF2] rounded-xl p-4 space-y-3">
-                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                          <h4 className="text-xs font-semibold text-slate-900 inline-flex items-center gap-1.5">
-                            <UserPlus className="h-3.5 w-3.5 text-[#0B479D]" />
-                            <span>Relacionar Aspirantes del Banco ({unlinkedCandidates.length})</span>
-                          </h4>
-                          <div className="relative sm:w-52">
+                        {postuladosForVacancy.length > 0 && (
+                          <div className="relative sm:w-64">
                             <input
                               type="search"
                               value={applicantPickerSearch}
                               onChange={(e) => setApplicantPickerSearch(e.target.value)}
-                              placeholder="Filtrar aspirante..."
-                              className="w-full pl-3 pr-7 py-1 text-xs bg-[#F8FAFD] border border-[#D8E1EE] rounded-full focus:bg-white focus:border-[#0B479D] focus:outline-none"
+                              placeholder="Filtrar por número o nombre..."
+                              className="w-full pl-3 pr-7 py-1.5 text-xs bg-[#F8FAFD] border border-[#D8E1EE] rounded-full focus:bg-white focus:border-[#0B479D] focus:outline-none"
                             />
                             <Search className="h-3 w-3 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                           </div>
-                        </div>
-
-                        {applicants.length === 0 ? (
-                          <p className="text-xs text-slate-500 py-3">
-                            Aún no hay aspirantes cargados en el banco documental. Sube hojas de
-                            vida y soportes para poder vincularlos.
-                          </p>
-                        ) : unlinkedCandidates.length === 0 ? (
-                          <p className="text-xs text-slate-500 py-3">
-                            Todos los aspirantes coincidentes ya están vinculados a esta vacante.
-                          </p>
-                        ) : (
-                          <div className="divide-y divide-[#EEF2F7] max-h-64 overflow-y-auto pr-1">
-                            {unlinkedCandidates.map(({ applicant, evalResult }) => (
-                              <div
-                                key={applicant.id}
-                                className="py-2.5 flex items-center justify-between gap-3 text-xs"
-                              >
-                                <div className="min-w-0">
-                                  <button
-                                    type="button"
-                                    onClick={() => onSelectApplicant(applicant)}
-                                    className="font-semibold text-slate-900 hover:text-[#0B479D] truncate block text-left cursor-pointer"
-                                  >
-                                    {applicant.nombreCompleto}
-                                  </button>
-                                  <p className="text-slate-500 truncate">
-                                    {applicant.profesionPrincipal} · {applicant.experienciaTotalEstimada} ·{' '}
-                                    <span
-                                      className={`font-semibold tabular-nums ${
-                                        evalResult.estado === 'cumple'
-                                          ? 'text-[#15803D]'
-                                          : evalResult.estado === 'parcial'
-                                            ? 'text-amber-700'
-                                            : 'text-slate-500'
-                                      }`}
-                                    >
-                                      {evalResult.puntaje}% ({evalResult.estado === 'cumple' ? 'Cumple' : evalResult.estado === 'parcial' ? 'Parcial' : 'Baja afinidad'})
-                                    </span>
-                                  </p>
-                                </div>
-
-                                <button
-                                  type="button"
-                                  onClick={() => void onLinkApplicant(vac.id, applicant.id)}
-                                  className="inline-flex items-center gap-1 px-3 py-1 text-xs font-medium text-[#0B479D] border border-[#BBD0F0] bg-white rounded-full hover:bg-[#EEF4FC] transition-colors shrink-0 cursor-pointer"
-                                >
-                                  <Link2 className="h-3 w-3" />
-                                  <span>Vincular</span>
-                                </button>
-                              </div>
-                            ))}
-                          </div>
                         )}
                       </div>
+
+                      {postuladosForVacancy.length === 0 ? (
+                        <p className="text-xs text-slate-500 py-3">
+                          No se registran postulados inscritos para {vac.codigo} en el corte actual.
+                        </p>
+                      ) : filteredPostuladosForVacancy.length === 0 ? (
+                        <p className="text-xs text-slate-500 py-3">
+                          Ningún postulado coincide con "{applicantPickerSearch}".
+                        </p>
+                      ) : (
+                        <div className="overflow-x-auto max-h-80 overflow-y-auto border border-[#EEF2F7] rounded-xl">
+                          <table className="w-full text-left border-collapse text-xs">
+                            <thead className="bg-[#F8FAFD] text-[11px] font-semibold text-slate-600 sticky top-0 border-b border-[#EEF2F7]">
+                              <tr>
+                                <th className="py-2.5 px-3 w-12">N.º</th>
+                                <th className="py-2.5 px-3">Inscripción / Documento</th>
+                                <th className="py-2.5 px-3">Nombre del Postulado</th>
+                                <th className="py-2.5 px-3">Nivel Educativo</th>
+                                <th className="py-2.5 px-3">Ubicación y Contacto</th>
+                                <th className="py-2.5 px-3 text-right">Estado / Soporte</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-[#EEF2F7]">
+                              {filteredPostuladosForVacancy.map((reg, idx) => {
+                                const bankMatch = applicantByCoreId.get(
+                                  extractCoreId(reg.identificacion)
+                                );
+                                return (
+                                  <tr key={reg.id} className="hover:bg-[#F8FAFD] transition-colors">
+                                    <td className="py-2.5 px-3 font-mono font-semibold text-[#0B479D] tabular-nums">
+                                      {idx + 1}
+                                    </td>
+                                    <td className="py-2.5 px-3 whitespace-nowrap">
+                                      <p className="font-mono font-medium text-slate-900">
+                                        {reg.idInscripcion || 'Sin número'}
+                                      </p>
+                                      <p className="font-mono text-[11px] text-slate-500">
+                                        {reg.tipoIdentificacion ? `${reg.tipoIdentificacion} ` : ''}
+                                        {reg.identificacion}
+                                      </p>
+                                    </td>
+                                    <td className="py-2.5 px-3">
+                                      <p className="font-semibold text-slate-900">{reg.nombre}</p>
+                                      {reg.municipio && (
+                                        <p className="text-[11px] text-slate-500">
+                                          {[reg.municipio, reg.departamento]
+                                            .filter(Boolean)
+                                            .join(', ')}
+                                        </p>
+                                      )}
+                                    </td>
+                                    <td className="py-2.5 px-3 text-slate-700">
+                                      {reg.nivelEducacion || '—'}
+                                    </td>
+                                    <td className="py-2.5 px-3">
+                                      <p className="text-slate-700 truncate max-w-[200px]">
+                                        {reg.correo || 'Sin correo'}
+                                      </p>
+                                      <p className="font-mono text-[11px] text-slate-500">
+                                        {reg.celular || 'Sin celular'}
+                                      </p>
+                                    </td>
+                                    <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                                      <div className="inline-flex items-center justify-end gap-2">
+                                        <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-[#F0FDF4] text-[#15803D]">
+                                          {reg.estado || 'Inscrito'}
+                                        </span>
+                                        {bankMatch && (
+                                          <button
+                                            type="button"
+                                            onClick={() => onSelectApplicant(bankMatch)}
+                                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-[#EEF4FC] text-[#0B479D] hover:bg-[#DCE9FB] transition-colors cursor-pointer"
+                                          >
+                                            <UserCheck className="h-3 w-3" />
+                                            <span>Ver soportes</span>
+                                          </button>
+                                        )}
+                                        {isSafeHttpUrl(reg.link) && (
+                                          <a
+                                            href={reg.link}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            title="Abrir inscripción en portal"
+                                            className="p-1.5 rounded-full border border-[#D8E1EE] text-[#0B479D] hover:bg-[#EEF4FC] transition-colors"
+                                          >
+                                            <ExternalLink className="h-3 w-3" />
+                                          </a>
+                                        )}
+                                      </div>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
                     </div>
+
+                    {/* Secondary Card: Only shown when local PDF/document dossiers exist or applicants are linked */}
+                    {(applicants.length > 0 || linkedItems.length > 0) && (
+                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                        <div className="bg-white border border-[#E5EAF2] rounded-xl p-4 space-y-3">
+                          <h4 className="text-xs font-semibold text-slate-900 inline-flex items-center gap-1.5">
+                            <UserCheck className="h-3.5 w-3.5 text-[#0B479D]" />
+                            <span>Aspirantes Vinculados del Banco ({linkedItems.length})</span>
+                          </h4>
+
+                          {linkedItems.length === 0 ? (
+                            <p className="text-xs text-slate-500 py-2">
+                              No hay aspirantes con soportes documentales vinculados a {vac.codigo}.
+                            </p>
+                          ) : (
+                            <div className="divide-y divide-[#EEF2F7]">
+                              {linkedItems.map(({ applicant, evalResult }) => (
+                                <div
+                                  key={applicant.id}
+                                  className="py-2.5 flex items-center justify-between gap-3 text-xs"
+                                >
+                                  <div className="min-w-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => onSelectApplicant(applicant)}
+                                      className="font-semibold text-slate-900 hover:text-[#0B479D] truncate block text-left cursor-pointer"
+                                    >
+                                      {applicant.nombreCompleto}
+                                    </button>
+                                    <p className="text-slate-500 truncate">
+                                      ID: {applicant.identificacion} · {applicant.nivelAcademicoMaximo} ·{' '}
+                                      <span
+                                        className={`font-semibold tabular-nums ${
+                                          evalResult.estado === 'cumple'
+                                            ? 'text-[#15803D]'
+                                            : evalResult.estado === 'parcial'
+                                              ? 'text-amber-700'
+                                              : 'text-red-700'
+                                        }`}
+                                      >
+                                        {evalResult.puntaje}% afinidad
+                                      </span>
+                                    </p>
+                                  </div>
+
+                                  <button
+                                    type="button"
+                                    onClick={() => void onUnlinkApplicant(vac.id, applicant.id)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-600 border border-[#D8E1EE] rounded-full hover:text-red-700 hover:bg-red-50 hover:border-red-200 transition-colors shrink-0 cursor-pointer"
+                                  >
+                                    <Unlink className="h-3 w-3" />
+                                    <span>Desvincular</span>
+                                  </button>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="bg-white border border-[#E5EAF2] rounded-xl p-4 space-y-3">
+                          <h4 className="text-xs font-semibold text-slate-900 inline-flex items-center gap-1.5">
+                            <UserPlus className="h-3.5 w-3.5 text-[#0B479D]" />
+                            <span>Relacionar desde Soportes Revisados ({unlinkedCandidates.length})</span>
+                          </h4>
+
+                          {unlinkedCandidates.length === 0 ? (
+                            <p className="text-xs text-slate-500 py-2">
+                              Todos los aspirantes con soportes revisados ya están vinculados.
+                            </p>
+                          ) : (
+                            <div className="divide-y divide-[#EEF2F7] max-h-56 overflow-y-auto pr-1">
+                              {unlinkedCandidates.map(({ applicant, evalResult }) => (
+                                <div
+                                  key={applicant.id}
+                                  className="py-2.5 flex items-center justify-between gap-3 text-xs"
+                                >
+                                  <div className="min-w-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => onSelectApplicant(applicant)}
+                                      className="font-semibold text-slate-900 hover:text-[#0B479D] truncate block text-left cursor-pointer"
+                                    >
+                                      {applicant.nombreCompleto}
+                                    </button>
+                                    <p className="text-slate-500 truncate">
+                                      {applicant.profesionPrincipal} · {applicant.experienciaTotalEstimada} ·{' '}
+                                      <span
+                                        className={`font-semibold tabular-nums ${
+                                          evalResult.estado === 'cumple'
+                                            ? 'text-[#15803D]'
+                                            : evalResult.estado === 'parcial'
+                                              ? 'text-amber-700'
+                                              : 'text-slate-500'
+                                        }`}
+                                      >
+                                        {evalResult.puntaje}% ({evalResult.estado === 'cumple' ? 'Cumple' : evalResult.estado === 'parcial' ? 'Parcial' : 'Baja afinidad'})
+                                      </span>
+                                    </p>
+                                  </div>
+
+                                  <button
+                                    type="button"
+                                    onClick={() => void onLinkApplicant(vac.id, applicant.id)}
+                                    className="inline-flex items-center gap-1 px-3 py-1 text-xs font-medium text-[#0B479D] border border-[#BBD0F0] bg-white rounded-full hover:bg-[#EEF4FC] transition-colors shrink-0 cursor-pointer"
+                                  >
+                                    <Link2 className="h-3 w-3" />
+                                    <span>Vincular</span>
+                                  </button>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </article>

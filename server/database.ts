@@ -5,7 +5,11 @@ import type {
   ApplicantProfile,
   DocumentRecord,
   FailedDocumentRecord,
+  PostuladoAreaRecord,
+  PostuladoRegistro,
+  PostuladosSyncMeta,
   RequirementsProfile,
+  VacanciesSyncMeta,
   VacancyApplicantLink,
   VacancyRecord,
 } from '../src/types/documents.ts';
@@ -20,6 +24,8 @@ import {
   normalizeKey,
   resolveApplicantIdForNewDocument,
 } from '../src/utils/applicantConsolidation.ts';
+import { DEFAULT_POSTULADOS_SYNC_META } from '../src/utils/postuladosUtils.ts';
+import { DEFAULT_VACANCIES_SYNC_META } from '../src/utils/vacancyUtils.ts';
 
 export {
   computeApplicantKey,
@@ -40,7 +46,11 @@ interface PersistedDatabase {
   failedDocuments?: FailedDocumentRecord[];
   requirementsProfile?: RequirementsProfile;
   vacancies?: VacancyRecord[];
+  vacanciesMeta?: VacanciesSyncMeta;
   vacancyLinks?: VacancyApplicantLink[];
+  postulados?: PostuladoAreaRecord[];
+  postuladosRegistros?: PostuladoRegistro[];
+  postuladosMeta?: PostuladosSyncMeta;
 }
 
 function ensureDirectories(): void {
@@ -60,7 +70,11 @@ function readDb(): PersistedDatabase {
       failedDocuments: [],
       requirementsProfile: DEFAULT_REQUIREMENTS_PROFILE,
       vacancies: [],
+      vacanciesMeta: DEFAULT_VACANCIES_SYNC_META,
       vacancyLinks: [],
+      postulados: [],
+      postuladosRegistros: [],
+      postuladosMeta: DEFAULT_POSTULADOS_SYNC_META,
     };
   }
   try {
@@ -75,7 +89,17 @@ function readDb(): PersistedDatabase {
         ? { ...DEFAULT_REQUIREMENTS_PROFILE, ...parsed.requirementsProfile }
         : DEFAULT_REQUIREMENTS_PROFILE,
       vacancies: Array.isArray(parsed.vacancies) ? parsed.vacancies : [],
+      vacanciesMeta: parsed.vacanciesMeta
+        ? { ...DEFAULT_VACANCIES_SYNC_META, ...parsed.vacanciesMeta }
+        : DEFAULT_VACANCIES_SYNC_META,
       vacancyLinks: Array.isArray(parsed.vacancyLinks) ? parsed.vacancyLinks : [],
+      postulados: Array.isArray(parsed.postulados) ? parsed.postulados : [],
+      postuladosRegistros: Array.isArray(parsed.postuladosRegistros)
+        ? parsed.postuladosRegistros
+        : [],
+      postuladosMeta: parsed.postuladosMeta
+        ? { ...DEFAULT_POSTULADOS_SYNC_META, ...parsed.postuladosMeta }
+        : DEFAULT_POSTULADOS_SYNC_META,
     };
     if (dedupedDocs.length < rawDocs.length) {
       writeDb(dbState);
@@ -87,7 +111,11 @@ function readDb(): PersistedDatabase {
       failedDocuments: [],
       requirementsProfile: DEFAULT_REQUIREMENTS_PROFILE,
       vacancies: [],
+      vacanciesMeta: DEFAULT_VACANCIES_SYNC_META,
       vacancyLinks: [],
+      postulados: [],
+      postuladosRegistros: [],
+      postuladosMeta: DEFAULT_POSTULADOS_SYNC_META,
     };
   }
 }
@@ -269,7 +297,11 @@ export function clearAllRecords(): void {
     failedDocuments: [],
     requirementsProfile: db.requirementsProfile,
     vacancies: db.vacancies ?? [],
+    vacanciesMeta: db.vacanciesMeta ?? DEFAULT_VACANCIES_SYNC_META,
     vacancyLinks: [],
+    postulados: db.postulados ?? [],
+    postuladosRegistros: db.postuladosRegistros ?? [],
+    postuladosMeta: db.postuladosMeta ?? DEFAULT_POSTULADOS_SYNC_META,
   });
   ensureDirectories();
   const files = fs.readdirSync(UPLOADS_DIR);
@@ -330,35 +362,83 @@ export function getVacancies(): VacancyRecord[] {
   return readDb().vacancies ?? [];
 }
 
+export function getVacanciesMeta(): VacanciesSyncMeta {
+  return readDb().vacanciesMeta ?? DEFAULT_VACANCIES_SYNC_META;
+}
+
+export function saveVacanciesMeta(updates: Partial<VacanciesSyncMeta>): VacanciesSyncMeta {
+  const db = readDb();
+  const next: VacanciesSyncMeta = {
+    ...(db.vacanciesMeta ?? DEFAULT_VACANCIES_SYNC_META),
+    ...updates,
+  };
+  db.vacanciesMeta = next;
+  writeDb(db);
+  return next;
+}
+
 export function upsertVacancies(
   incoming: VacancyRecord[],
-  replaceAll = false
+  replaceAll = false,
+  metaUpdates?: Partial<VacanciesSyncMeta>
 ): VacancyRecord[] {
   const db = readDb();
   if (replaceAll) {
     const validIds = new Set(incoming.map((v) => v.id));
     db.vacancies = incoming;
     db.vacancyLinks = (db.vacancyLinks ?? []).filter((l) => validIds.has(l.vacancyId));
-    writeDb(db);
-    return incoming;
+  } else {
+    const next = [...(db.vacancies ?? [])];
+    for (const vac of incoming) {
+      const idx = next.findIndex(
+        (existing) =>
+          existing.id === vac.id ||
+          normalizeKey(existing.codigo) === normalizeKey(vac.codigo)
+      );
+      if (idx !== -1) {
+        next[idx] = { ...vac, id: next[idx].id };
+      } else {
+        next.push(vac);
+      }
+    }
+    db.vacancies = next;
   }
+  if (metaUpdates) {
+    db.vacanciesMeta = {
+      ...(db.vacanciesMeta ?? DEFAULT_VACANCIES_SYNC_META),
+      ...metaUpdates,
+      totalVacancies: db.vacancies.length,
+    };
+  }
+  writeDb(db);
+  return db.vacancies;
+}
 
-  const next = [...(db.vacancies ?? [])];
-  for (const vac of incoming) {
-    const idx = next.findIndex(
-      (existing) =>
-        existing.id === vac.id ||
-        normalizeKey(existing.codigo) === normalizeKey(vac.codigo)
+export function syncDriveVacanciesWithManual(
+  driveVacancies: VacancyRecord[],
+  metaUpdates: Partial<VacanciesSyncMeta>
+): VacancyRecord[] {
+  const db = readDb();
+  const manualOnly = (db.vacancies ?? []).filter((v) => v.origen === 'manual');
+  const merged = [...driveVacancies];
+  for (const m of manualOnly) {
+    const existsIdx = merged.findIndex(
+      (d) => d.id === m.id || normalizeKey(d.codigo) === normalizeKey(m.codigo)
     );
-    if (idx !== -1) {
-      next[idx] = { ...vac, id: next[idx].id };
-    } else {
-      next.push(vac);
+    if (existsIdx === -1) {
+      merged.push(m);
     }
   }
-  db.vacancies = next;
+  const validIds = new Set(merged.map((v) => v.id));
+  db.vacancies = merged;
+  db.vacancyLinks = (db.vacancyLinks ?? []).filter((l) => validIds.has(l.vacancyId));
+  db.vacanciesMeta = {
+    ...(db.vacanciesMeta ?? DEFAULT_VACANCIES_SYNC_META),
+    ...metaUpdates,
+    totalVacancies: merged.length,
+  };
   writeDb(db);
-  return next;
+  return merged;
 }
 
 export function saveSingleVacancy(vacancy: VacancyRecord): VacancyRecord[] {
@@ -380,6 +460,12 @@ export function clearAllVacancies(): void {
   const db = readDb();
   db.vacancies = [];
   db.vacancyLinks = [];
+  if (db.vacanciesMeta) {
+    db.vacanciesMeta = {
+      ...db.vacanciesMeta,
+      totalVacancies: 0,
+    };
+  }
   writeDb(db);
 }
 
@@ -425,4 +511,142 @@ export function unlinkApplicantFromVacancy(
   writeDb(db);
   return links;
 }
+
+export function getPostulados(): PostuladoAreaRecord[] {
+  return readDb().postulados ?? [];
+}
+
+export function getPostuladosMeta(): PostuladosSyncMeta {
+  return readDb().postuladosMeta ?? DEFAULT_POSTULADOS_SYNC_META;
+}
+
+export function savePostuladosMeta(
+  updates: Partial<PostuladosSyncMeta>
+): PostuladosSyncMeta {
+  const db = readDb();
+  const next: PostuladosSyncMeta = {
+    ...(db.postuladosMeta ?? DEFAULT_POSTULADOS_SYNC_META),
+    ...updates,
+  };
+  db.postuladosMeta = next;
+  writeDb(db);
+  return next;
+}
+
+export function upsertPostulados(
+  incoming: PostuladoAreaRecord[],
+  replaceAll = true,
+  metaUpdates?: Partial<PostuladosSyncMeta>
+): { postulados: PostuladoAreaRecord[]; postuladosMeta: PostuladosSyncMeta } {
+  const db = readDb();
+  let nextList: PostuladoAreaRecord[];
+  if (replaceAll) {
+    nextList = incoming;
+  } else {
+    nextList = [...(db.postulados ?? [])];
+    for (const item of incoming) {
+      const idx = nextList.findIndex(
+        (existing) =>
+          existing.id === item.id ||
+          normalizeKey(existing.etiqueta) === normalizeKey(item.etiqueta)
+      );
+      if (idx !== -1) {
+        nextList[idx] = { ...item, id: nextList[idx].id };
+      } else {
+        nextList.push(item);
+      }
+    }
+  }
+  const nextMeta: PostuladosSyncMeta = {
+    ...(db.postuladosMeta ?? DEFAULT_POSTULADOS_SYNC_META),
+    ...(metaUpdates ?? {}),
+  };
+  db.postulados = nextList;
+  db.postuladosMeta = nextMeta;
+  writeDb(db);
+  return { postulados: nextList, postuladosMeta: nextMeta };
+}
+
+export function saveSinglePostulado(record: PostuladoAreaRecord): PostuladoAreaRecord[] {
+  return upsertPostulados([record], false).postulados;
+}
+
+export function deletePostuladoRecord(id: string): boolean {
+  const db = readDb();
+  const current = db.postulados ?? [];
+  const next = current.filter((p) => p.id !== id);
+  if (next.length === current.length) return false;
+  db.postulados = next;
+  writeDb(db);
+  return true;
+}
+
+export function clearAllPostulados(): void {
+  const db = readDb();
+  db.postulados = [];
+  db.postuladosRegistros = [];
+  if (db.postuladosMeta) {
+    db.postuladosMeta = {
+      ...db.postuladosMeta,
+      totalGeneralExcel: undefined,
+    };
+  }
+  writeDb(db);
+}
+
+export function getPostuladosRegistros(): PostuladoRegistro[] {
+  return readDb().postuladosRegistros ?? [];
+}
+
+export function upsertPostuladosRegistros(
+  incoming: PostuladoRegistro[],
+  replaceAll = true,
+  metaUpdates?: Partial<PostuladosSyncMeta>,
+  summaryAreas?: PostuladoAreaRecord[]
+): {
+  postuladosRegistros: PostuladoRegistro[];
+  postulados: PostuladoAreaRecord[];
+  postuladosMeta: PostuladosSyncMeta;
+} {
+  const db = readDb();
+  let nextRegistros: PostuladoRegistro[];
+  if (replaceAll) {
+    nextRegistros = incoming;
+  } else {
+    nextRegistros = [...(db.postuladosRegistros ?? [])];
+    for (const item of incoming) {
+      const idx = nextRegistros.findIndex(
+        (existing) =>
+          existing.id === item.id ||
+          (item.idInscripcion && existing.idInscripcion === item.idInscripcion)
+      );
+      if (idx !== -1) {
+        nextRegistros[idx] = { ...item, id: nextRegistros[idx].id };
+      } else {
+        nextRegistros.push(item);
+      }
+    }
+  }
+  const nextMeta: PostuladosSyncMeta = {
+    ...(db.postuladosMeta ?? DEFAULT_POSTULADOS_SYNC_META),
+    ...(metaUpdates ?? {}),
+    totalGeneralExcel: nextRegistros.length,
+  };
+  const nextAreas = summaryAreas ?? db.postulados ?? [];
+  db.postuladosRegistros = nextRegistros;
+  db.postulados = nextAreas;
+  db.postuladosMeta = nextMeta;
+  writeDb(db);
+  return {
+    postuladosRegistros: nextRegistros,
+    postulados: nextAreas,
+    postuladosMeta: nextMeta,
+  };
+}
+
+export function clearAllPostuladosRegistros(): void {
+  clearAllPostulados();
+}
+
+
 

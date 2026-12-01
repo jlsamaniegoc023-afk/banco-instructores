@@ -1,11 +1,17 @@
 import type {
   DocumentRecord,
   FailedDocumentRecord,
+  PostuladoAreaRecord,
+  PostuladoRegistro,
+  PostuladosSyncMeta,
   RequirementsProfile,
+  VacanciesSyncMeta,
   VacancyApplicantLink,
   VacancyRecord,
 } from '../types/documents';
 import { DEFAULT_REQUIREMENTS_PROFILE } from './applicantConsolidation';
+import { DEFAULT_POSTULADOS_SYNC_META } from './postuladosUtils';
+import { DEFAULT_VACANCIES_SYNC_META } from './vacancyUtils';
 
 const DB_NAME = 'veridoc_local_db';
 const DB_VERSION = 1;
@@ -22,7 +28,11 @@ export interface ClientDbSnapshot {
   requirementsProfile: RequirementsProfile;
   pendingSyncIds: string[];
   vacancies: VacancyRecord[];
+  vacanciesMeta: VacanciesSyncMeta;
   vacancyLinks: VacancyApplicantLink[];
+  postulados: PostuladoAreaRecord[];
+  postuladosRegistros: PostuladoRegistro[];
+  postuladosMeta: PostuladosSyncMeta;
 }
 
 let openDbPromise: Promise<IDBDatabase | null> | null = null;
@@ -133,13 +143,28 @@ function readLegacyLocalStorage(): Partial<ClientDbSnapshot> {
 }
 
 export async function loadClientDbState(): Promise<ClientDbSnapshot> {
-  const [docs, failed, profile, pendingSyncIds, vacancies, vacancyLinks] = await Promise.all([
+  const [
+    docs,
+    failed,
+    profile,
+    pendingSyncIds,
+    vacancies,
+    vacanciesMeta,
+    vacancyLinks,
+    postulados,
+    postuladosRegistros,
+    postuladosMeta,
+  ] = await Promise.all([
     idbGet<DocumentRecord[]>(STORE_KV, 'documents'),
     idbGet<FailedDocumentRecord[]>(STORE_KV, 'failedDocuments'),
     idbGet<RequirementsProfile>(STORE_KV, 'requirementsProfile'),
     idbGet<string[]>(STORE_KV, 'pendingSyncIds'),
     idbGet<VacancyRecord[]>(STORE_KV, 'vacancies'),
+    idbGet<VacanciesSyncMeta>(STORE_KV, 'vacanciesMeta'),
     idbGet<VacancyApplicantLink[]>(STORE_KV, 'vacancyLinks'),
+    idbGet<PostuladoAreaRecord[]>(STORE_KV, 'postulados'),
+    idbGet<PostuladoRegistro[]>(STORE_KV, 'postuladosRegistros'),
+    idbGet<PostuladosSyncMeta>(STORE_KV, 'postuladosMeta'),
   ]);
 
   if (
@@ -147,7 +172,11 @@ export async function loadClientDbState(): Promise<ClientDbSnapshot> {
     failed !== undefined ||
     profile !== undefined ||
     vacancies !== undefined ||
-    vacancyLinks !== undefined
+    vacanciesMeta !== undefined ||
+    vacancyLinks !== undefined ||
+    postulados !== undefined ||
+    postuladosRegistros !== undefined ||
+    postuladosMeta !== undefined
   ) {
     return {
       documents: Array.isArray(docs) ? docs : [],
@@ -157,7 +186,15 @@ export async function loadClientDbState(): Promise<ClientDbSnapshot> {
         : DEFAULT_REQUIREMENTS_PROFILE,
       pendingSyncIds: Array.isArray(pendingSyncIds) ? pendingSyncIds : [],
       vacancies: Array.isArray(vacancies) ? vacancies : [],
+      vacanciesMeta: vacanciesMeta
+        ? { ...DEFAULT_VACANCIES_SYNC_META, ...vacanciesMeta }
+        : DEFAULT_VACANCIES_SYNC_META,
       vacancyLinks: Array.isArray(vacancyLinks) ? vacancyLinks : [],
+      postulados: Array.isArray(postulados) ? postulados : [],
+      postuladosRegistros: Array.isArray(postuladosRegistros) ? postuladosRegistros : [],
+      postuladosMeta: postuladosMeta
+        ? { ...DEFAULT_POSTULADOS_SYNC_META, ...postuladosMeta }
+        : DEFAULT_POSTULADOS_SYNC_META,
     };
   }
 
@@ -169,7 +206,11 @@ export async function loadClientDbState(): Promise<ClientDbSnapshot> {
     requirementsProfile: legacy.requirementsProfile ?? DEFAULT_REQUIREMENTS_PROFILE,
     pendingSyncIds: [],
     vacancies: [],
+    vacanciesMeta: DEFAULT_VACANCIES_SYNC_META,
     vacancyLinks: [],
+    postulados: [],
+    postuladosRegistros: [],
+    postuladosMeta: DEFAULT_POSTULADOS_SYNC_META,
   };
   if (snapshot.documents.length > 0 || snapshot.failedDocuments.length > 0) {
     await saveClientDbState(snapshot);
@@ -195,8 +236,20 @@ export async function saveClientDbState(snapshot: Partial<ClientDbSnapshot>): Pr
   if (snapshot.vacancies !== undefined) {
     tasks.push(idbSet(STORE_KV, 'vacancies', snapshot.vacancies));
   }
+  if (snapshot.vacanciesMeta !== undefined) {
+    tasks.push(idbSet(STORE_KV, 'vacanciesMeta', snapshot.vacanciesMeta));
+  }
   if (snapshot.vacancyLinks !== undefined) {
     tasks.push(idbSet(STORE_KV, 'vacancyLinks', snapshot.vacancyLinks));
+  }
+  if (snapshot.postulados !== undefined) {
+    tasks.push(idbSet(STORE_KV, 'postulados', snapshot.postulados));
+  }
+  if (snapshot.postuladosRegistros !== undefined) {
+    tasks.push(idbSet(STORE_KV, 'postuladosRegistros', snapshot.postuladosRegistros));
+  }
+  if (snapshot.postuladosMeta !== undefined) {
+    tasks.push(idbSet(STORE_KV, 'postuladosMeta', snapshot.postuladosMeta));
   }
   await Promise.all(tasks);
 }

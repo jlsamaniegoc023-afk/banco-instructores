@@ -12,6 +12,7 @@ import {
   GraduationCap,
   Menu,
   Trash2,
+  UserCheck,
   Users,
   X,
 } from 'lucide-react';
@@ -20,6 +21,7 @@ import { CertificatesTableView } from './components/CertificatesTableView';
 import { ClassifiedDocumentsView } from './components/ClassifiedDocumentsView';
 import { IngestionWorkspace } from './components/IngestionWorkspace';
 import { InspectorDrawer } from './components/InspectorDrawer';
+import { PostuladosView } from './components/PostuladosView';
 import { UnreadableReportView } from './components/UnreadableReportView';
 import { VacanciesView } from './components/VacanciesView';
 import type {
@@ -28,7 +30,11 @@ import type {
   DocumentRecord,
   FailedDocumentReason,
   FailedDocumentRecord,
+  PostuladoAreaRecord,
+  PostuladoRegistro,
+  PostuladosSyncMeta,
   RequirementsProfile,
+  VacanciesSyncMeta,
   VacancyApplicantLink,
   VacancyRecord,
 } from './types/documents';
@@ -51,12 +57,14 @@ import {
   saveClientDbState,
   saveClientDocumentBlob,
 } from './utils/localStorageDb';
-import { vacancyToRequirementsProfile } from './utils/vacancyUtils';
+import { DEFAULT_POSTULADOS_SYNC_META } from './utils/postuladosUtils';
+import { DEFAULT_VACANCIES_SYNC_META } from './utils/vacancyUtils';
 
 type ActiveSection =
   | 'upload'
   | 'applicants'
   | 'vacancies'
+  | 'postulados'
   | 'academic'
   | 'labor'
   | 'classified'
@@ -77,6 +85,7 @@ const SECTION_LABELS: Record<ActiveSection, string> = {
   upload: 'Carga y Análisis',
   applicants: 'Hojas de Vida y Perfil',
   vacancies: 'Vacantes / Necesidades',
+  postulados: 'Aspirantes Postulados',
   academic: 'Certificados Académicos',
   labor: 'Certificaciones Laborales',
   classified: 'Todos los Documentos',
@@ -358,7 +367,15 @@ export default function App() {
   const [requirementsProfile, setRequirementsProfile] =
     useState<RequirementsProfile>(DEFAULT_REQUIREMENTS_PROFILE);
   const [vacancies, setVacancies] = useState<VacancyRecord[]>([]);
+  const [vacanciesMeta, setVacanciesMeta] = useState<VacanciesSyncMeta>(
+    DEFAULT_VACANCIES_SYNC_META
+  );
   const [vacancyLinks, setVacancyLinks] = useState<VacancyApplicantLink[]>([]);
+  const [postulados, setPostulados] = useState<PostuladoAreaRecord[]>([]);
+  const [postuladosRegistros, setPostuladosRegistros] = useState<PostuladoRegistro[]>([]);
+  const [postuladosMeta, setPostuladosMeta] = useState<PostuladosSyncMeta>(
+    DEFAULT_POSTULADOS_SYNC_META
+  );
   const [stats, setStats] = useState<DatabaseStats>({
     totalAspirantes: 0,
     totalDocumentos: 0,
@@ -383,7 +400,11 @@ export default function App() {
   const localFailedRef = useRef<FailedDocumentRecord[]>([]);
   const localProfileRef = useRef<RequirementsProfile>(DEFAULT_REQUIREMENTS_PROFILE);
   const localVacanciesRef = useRef<VacancyRecord[]>([]);
+  const localVacanciesMetaRef = useRef<VacanciesSyncMeta>(DEFAULT_VACANCIES_SYNC_META);
   const localVacancyLinksRef = useRef<VacancyApplicantLink[]>([]);
+  const localPostuladosRef = useRef<PostuladoAreaRecord[]>([]);
+  const localPostuladosRegistrosRef = useRef<PostuladoRegistro[]>([]);
+  const localPostuladosMetaRef = useRef<PostuladosSyncMeta>(DEFAULT_POSTULADOS_SYNC_META);
   const pendingSyncIdsRef = useRef<string[]>([]);
   const queuedFilesRef = useRef<Map<string, ExtractedClientFile>>(new Map());
   const runtimeRef = useRef<AppRuntime>('node');
@@ -401,7 +422,11 @@ export default function App() {
       requirementsProfile: localProfileRef.current,
       pendingSyncIds: pendingSyncIdsRef.current,
       vacancies: localVacanciesRef.current,
+      vacanciesMeta: localVacanciesMetaRef.current,
       vacancyLinks: localVacancyLinksRef.current,
+      postulados: localPostuladosRef.current,
+      postuladosRegistros: localPostuladosRegistrosRef.current,
+      postuladosMeta: localPostuladosMetaRef.current,
     });
   }, []);
 
@@ -415,17 +440,54 @@ export default function App() {
         requirementsProfile: localProfileRef.current,
         pendingSyncIds: pendingSyncIdsRef.current,
         vacancies: localVacanciesRef.current,
+        vacanciesMeta: localVacanciesMetaRef.current,
         vacancyLinks: localVacancyLinksRef.current,
+        postulados: localPostuladosRef.current,
+        postuladosRegistros: localPostuladosRegistrosRef.current,
+        postuladosMeta: localPostuladosMetaRef.current,
       });
     }, 1500);
   }, []);
 
   const applyVacancyState = useCallback(
-    (nextVacancies: VacancyRecord[], nextLinks: VacancyApplicantLink[], persistImmediately = true) => {
+    (
+      nextVacancies: VacancyRecord[],
+      nextLinks: VacancyApplicantLink[],
+      nextMeta?: VacanciesSyncMeta,
+      persistImmediately = true
+    ) => {
       localVacanciesRef.current = nextVacancies;
       localVacancyLinksRef.current = nextLinks;
       setVacancies(nextVacancies);
       setVacancyLinks(nextLinks);
+      if (nextMeta) {
+        localVacanciesMetaRef.current = nextMeta;
+        setVacanciesMeta(nextMeta);
+      }
+      if (persistImmediately) {
+        flushClientDbPersist();
+      } else {
+        scheduleClientDbPersist();
+      }
+    },
+    [flushClientDbPersist, scheduleClientDbPersist]
+  );
+
+  const applyPostuladosState = useCallback(
+    (
+      nextPostulados: PostuladoAreaRecord[],
+      nextMeta: PostuladosSyncMeta,
+      nextRegistros?: PostuladoRegistro[],
+      persistImmediately = true
+    ) => {
+      localPostuladosRef.current = nextPostulados;
+      localPostuladosMetaRef.current = nextMeta;
+      setPostulados(nextPostulados);
+      setPostuladosMeta(nextMeta);
+      if (nextRegistros !== undefined) {
+        localPostuladosRegistrosRef.current = nextRegistros;
+        setPostuladosRegistros(nextRegistros);
+      }
       if (persistImmediately) {
         flushClientDbPersist();
       } else {
@@ -516,7 +578,11 @@ export default function App() {
         failedDocuments?: FailedDocumentRecord[];
         requirementsProfile?: RequirementsProfile;
         vacancies?: VacancyRecord[];
+        vacanciesMeta?: VacanciesSyncMeta;
         vacancyLinks?: VacancyApplicantLink[];
+        postulados?: PostuladoAreaRecord[];
+        postuladosRegistros?: PostuladoRegistro[];
+        postuladosMeta?: PostuladosSyncMeta;
         stats: DatabaseStats;
         runtime?: AppRuntime;
       }>('/api/database');
@@ -526,9 +592,17 @@ export default function App() {
         runtimeRef.current = detectedRuntime;
         setRuntime(detectedRuntime);
         localVacanciesRef.current = localSnapshot.vacancies;
+        localVacanciesMetaRef.current = localSnapshot.vacanciesMeta;
         localVacancyLinksRef.current = localSnapshot.vacancyLinks;
+        localPostuladosRef.current = localSnapshot.postulados;
+        localPostuladosRegistrosRef.current = localSnapshot.postuladosRegistros;
+        localPostuladosMetaRef.current = localSnapshot.postuladosMeta;
         setVacancies(localSnapshot.vacancies);
+        setVacanciesMeta(localSnapshot.vacanciesMeta);
         setVacancyLinks(localSnapshot.vacancyLinks);
+        setPostulados(localSnapshot.postulados);
+        setPostuladosRegistros(localSnapshot.postuladosRegistros);
+        setPostuladosMeta(localSnapshot.postuladosMeta);
         applyClientState(
           localSnapshot.documents,
           localSnapshot.failedDocuments,
@@ -562,12 +636,29 @@ export default function App() {
         : localSnapshot.requirementsProfile;
       const mergedFailed = serverData.failedDocuments ?? localSnapshot.failedDocuments;
       const mergedVacancies = serverData.vacancies ?? localSnapshot.vacancies;
+      const mergedVacanciesMeta = serverData.vacanciesMeta
+        ? { ...DEFAULT_VACANCIES_SYNC_META, ...serverData.vacanciesMeta }
+        : localSnapshot.vacanciesMeta;
       const mergedLinks = serverData.vacancyLinks ?? localSnapshot.vacancyLinks;
+      const mergedPostulados = serverData.postulados ?? localSnapshot.postulados;
+      const mergedRegistros =
+        serverData.postuladosRegistros ?? localSnapshot.postuladosRegistros;
+      const mergedPostuladosMeta = serverData.postuladosMeta
+        ? { ...DEFAULT_POSTULADOS_SYNC_META, ...serverData.postuladosMeta }
+        : localSnapshot.postuladosMeta;
 
       localVacanciesRef.current = mergedVacancies;
+      localVacanciesMetaRef.current = mergedVacanciesMeta;
       localVacancyLinksRef.current = mergedLinks;
+      localPostuladosRef.current = mergedPostulados;
+      localPostuladosRegistrosRef.current = mergedRegistros;
+      localPostuladosMetaRef.current = mergedPostuladosMeta;
       setVacancies(mergedVacancies);
+      setVacanciesMeta(mergedVacanciesMeta);
       setVacancyLinks(mergedLinks);
+      setPostulados(mergedPostulados);
+      setPostuladosRegistros(mergedRegistros);
+      setPostuladosMeta(mergedPostuladosMeta);
 
       applyClientState(mergedDocs, mergedFailed, mergedProfile, stillPending);
     } catch {
@@ -581,6 +672,12 @@ export default function App() {
     prewarmBrowserOcr();
     void refreshDatabase();
   }, [refreshDatabase]);
+
+  useEffect(() => {
+    if ((section === 'postulados' || section === 'vacancies') && runtime === 'node') {
+      void refreshDatabase();
+    }
+  }, [section, runtime, refreshDatabase]);
 
   // Lazily hydrate preview ObjectURL from IndexedDB when opening a locally analyzed document
   useEffect(() => {
@@ -1110,16 +1207,36 @@ export default function App() {
       const res = await safeFetchJson<{
         vacancies?: VacancyRecord[];
         vacancyLinks?: VacancyApplicantLink[];
+        vacanciesMeta?: VacanciesSyncMeta;
       }>('/api/vacancies/bulk', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ vacancies: imported, replaceAll }),
       });
       if (res?.vacancies) {
-        applyVacancyState(res.vacancies, res.vacancyLinks ?? nextLinks);
+        applyVacancyState(res.vacancies, res.vacancyLinks ?? nextLinks, res.vacanciesMeta);
       }
     }
   };
+
+  const handleRefreshVacanciesSync = useCallback(async () => {
+    if (runtimeRef.current === 'node') {
+      const res = await safeFetchJson<{
+        vacancies?: VacancyRecord[];
+        vacancyLinks?: VacancyApplicantLink[];
+        vacanciesMeta?: VacanciesSyncMeta;
+      }>('/api/vacancies/sync', { method: 'POST' });
+      if (res?.vacancies) {
+        applyVacancyState(
+          res.vacancies,
+          res.vacancyLinks ?? localVacancyLinksRef.current,
+          res.vacanciesMeta
+        );
+        return;
+      }
+    }
+    await refreshDatabase();
+  }, [applyVacancyState, refreshDatabase]);
 
   const handleSaveVacancy = async (vacancy: VacancyRecord) => {
     const nextVacancies = [...localVacanciesRef.current];
@@ -1145,16 +1262,6 @@ export default function App() {
       if (res?.vacancies) {
         applyVacancyState(res.vacancies, localVacancyLinksRef.current);
       }
-    }
-  };
-
-  const handleDeleteVacancy = async (id: string) => {
-    const nextVacancies = localVacanciesRef.current.filter((v) => v.id !== id);
-    const nextLinks = localVacancyLinksRef.current.filter((l) => l.vacancyId !== id);
-    applyVacancyState(nextVacancies, nextLinks);
-
-    if (runtime === 'node') {
-      await safeFetchJson(`/api/vacancies/${id}`, { method: 'DELETE' });
     }
   };
 
@@ -1217,12 +1324,6 @@ export default function App() {
     }
   };
 
-  const handleEvaluateBankWithVacancy = async (vacancy: VacancyRecord) => {
-    const profile = vacancyToRequirementsProfile(vacancy);
-    await handleSaveRequirements(profile);
-    setSection('applicants');
-  };
-
   const handleRetryFailedRecord = async (item: FailedDocumentRecord) => {
     const matched = Array.from(queuedFilesRef.current.values()).find(
       (f) =>
@@ -1262,6 +1363,61 @@ export default function App() {
     }
   };
 
+  const handleImportRegistros = useCallback(
+    async (
+      imported: PostuladoRegistro[],
+      replaceAll: boolean,
+      metaUpdates?: Partial<PostuladosSyncMeta>
+    ) => {
+      const nextList = replaceAll ? imported : [...localPostuladosRegistrosRef.current, ...imported];
+      const nextMeta: PostuladosSyncMeta = {
+        ...localPostuladosMetaRef.current,
+        ...(metaUpdates ?? {}),
+        totalGeneralExcel: nextList.length,
+      };
+      applyPostuladosState(localPostuladosRef.current, nextMeta, nextList);
+
+      if (runtimeRef.current === 'node') {
+        const res = await safeFetchJson<{
+          postuladosRegistros?: PostuladoRegistro[];
+          postulados?: PostuladoAreaRecord[];
+          postuladosMeta?: PostuladosSyncMeta;
+        }>('/api/postulados/registros/bulk', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ registros: imported, replaceAll, meta: metaUpdates }),
+        });
+        if (res?.postuladosRegistros) {
+          applyPostuladosState(
+            res.postulados ?? localPostuladosRef.current,
+            res.postuladosMeta ?? nextMeta,
+            res.postuladosRegistros
+          );
+        }
+      }
+    },
+    [applyPostuladosState]
+  );
+
+  const handleRefreshPostuladosSync = useCallback(async () => {
+    if (runtimeRef.current === 'node') {
+      const res = await safeFetchJson<{
+        postulados?: PostuladoAreaRecord[];
+        postuladosRegistros?: PostuladoRegistro[];
+        postuladosMeta?: PostuladosSyncMeta;
+      }>('/api/postulados/sync', { method: 'POST' });
+      if (res?.postuladosRegistros) {
+        applyPostuladosState(
+          res.postulados ?? localPostuladosRef.current,
+          res.postuladosMeta ?? localPostuladosMetaRef.current,
+          res.postuladosRegistros
+        );
+        return;
+      }
+    }
+    await refreshDatabase();
+  }, [applyPostuladosState, refreshDatabase]);
+
   const handleDownloadExport = async (format: 'xlsx' | 'csv') => {
     const endpoint = format === 'xlsx' ? '/api/export/xlsx' : '/api/export/csv';
     const fileName =
@@ -1280,6 +1436,8 @@ export default function App() {
           requirementsProfile,
           vacancies,
           vacancyLinks,
+          postulados,
+          postuladosRegistros,
         }),
       });
       const contentType = res.headers.get('content-type') || '';
@@ -1306,7 +1464,9 @@ export default function App() {
         requirementsProfile,
         failedDocuments,
         vacancies,
-        vacancyLinks
+        vacancyLinks,
+        postulados,
+        postuladosRegistros
       );
     } else {
       downloadClientCsv(applicants);
@@ -1319,6 +1479,11 @@ export default function App() {
   const inspectedDoc = inspectedDocId
     ? documents.find((d) => d.id === inspectedDocId) ?? null
     : null;
+
+  const totalPostuladosCount =
+    postuladosRegistros.length > 0
+      ? postuladosRegistros.length
+      : postulados.reduce((acc, p) => acc + p.numeroInscritos, 0);
 
   const navGroups: Array<{
     groupLabel: string;
@@ -1349,6 +1514,12 @@ export default function App() {
           label: 'Vacantes / Necesidades',
           count: vacancies.length,
           Icon: ClipboardList,
+        },
+        {
+          id: 'postulados',
+          label: 'Aspirantes Postulados',
+          count: totalPostuladosCount,
+          Icon: UserCheck,
         },
       ],
     },
@@ -1707,19 +1878,36 @@ export default function App() {
           {section === 'vacancies' && (
             <VacanciesView
               vacancies={vacancies}
+              vacanciesMeta={vacanciesMeta}
               applicants={applicants}
+              postuladosRegistros={postuladosRegistros}
               vacancyLinks={vacancyLinks}
               onImportVacancies={handleImportVacancies}
+              onRefreshSync={handleRefreshVacanciesSync}
               onSaveVacancy={handleSaveVacancy}
-              onDeleteVacancy={handleDeleteVacancy}
               onClearVacancies={handleClearVacancies}
               onLinkApplicant={handleLinkApplicantToVacancy}
               onUnlinkApplicant={handleUnlinkApplicantFromVacancy}
-              onEvaluateBankWithVacancy={handleEvaluateBankWithVacancy}
               onSelectApplicant={(applicant) => {
                 setInspectedApplicantId(applicant.id);
                 setInspectedDocId(applicant.documentos[0]?.id ?? null);
               }}
+            />
+          )}
+
+          {section === 'postulados' && (
+            <PostuladosView
+              registros={postuladosRegistros}
+              postuladosMeta={postuladosMeta}
+              vacancies={vacancies}
+              applicants={applicants}
+              onImportRegistros={handleImportRegistros}
+              onRefreshSync={handleRefreshPostuladosSync}
+              onSelectApplicant={(applicant) => {
+                setInspectedApplicantId(applicant.id);
+                setInspectedDocId(applicant.documentos[0]?.id ?? null);
+              }}
+              onNavigateToVacancies={() => setSection('vacancies')}
             />
           )}
 

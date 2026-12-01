@@ -3,11 +3,17 @@ import type {
   ApplicantProfile,
   DocumentRecord,
   FailedDocumentRecord,
+  PostuladoAreaRecord,
+  PostuladoRegistro,
   ProfileMatchStatus,
   RequirementsProfile,
   VacancyApplicantLink,
   VacancyRecord,
 } from '../src/types/documents.ts';
+import {
+  formatShortDateCo,
+  matchAreaToVacanciesAndApplicants,
+} from '../src/utils/postuladosUtils.ts';
 import { evaluateApplicantAgainstVacancy } from '../src/utils/vacancyUtils.ts';
 import {
   categorizeApplicantDocuments,
@@ -222,7 +228,9 @@ export async function buildApplicantsWorkbookBuffer(
   requirementsProfile?: RequirementsProfile,
   failedDocuments: FailedDocumentRecord[] = [],
   vacancies: VacancyRecord[] = [],
-  vacancyLinks: VacancyApplicantLink[] = []
+  vacancyLinks: VacancyApplicantLink[] = [],
+  postulados: PostuladoAreaRecord[] = [],
+  postuladosRegistros: PostuladoRegistro[] = []
 ): Promise<Buffer> {
   const wb = new ExcelJS.Workbook();
   wb.creator = 'Base de Aspirantes Banco de Instructores';
@@ -303,6 +311,155 @@ export async function buildApplicantsWorkbookBuffer(
       row.height = estimateRowHeight(rowVals, vacWidths, 20);
     });
     vacSheet.views = [{ state: 'frozen', ySplit: 1 }];
+  }
+
+  if (postuladosRegistros.length > 0) {
+    const regSheet = wb.addWorksheet('Aspirantes_Postulados');
+    usedSheetNames.add('aspirantes_postulados');
+    const headers = [
+      'Id Inscripción',
+      'Código Contratación',
+      'Programa',
+      'Competencia Laboral',
+      'Nivel Educación',
+      'Tipo de Formación',
+      'Identificación',
+      'Nombre',
+      'Correo',
+      'Celular',
+      'Departamento',
+      'Municipio',
+      'Estado',
+      'Fecha Inscripción',
+    ];
+    const widths = [18, 18, 38, 42, 24, 30, 16, 30, 28, 16, 18, 18, 12, 16];
+    widths.forEach((w, i) => {
+      regSheet.getColumn(i + 1).width = w;
+    });
+    const hRow = regSheet.getRow(1);
+    hRow.height = 24;
+    headers.forEach((h, i) => {
+      const cell = hRow.getCell(i + 1);
+      cell.value = h;
+      styleCell(cell, {
+        bold: true,
+        size: 10,
+        color: 'FFFFFFFF',
+        fill: 'FF0B479D',
+        align: 'center',
+      });
+    });
+
+    postuladosRegistros.forEach((r, idx) => {
+      const row = regSheet.getRow(idx + 2);
+      const vals = [
+        r.idInscripcion,
+        r.codigoContratacion,
+        r.programa,
+        r.competenciaLaboral,
+        r.nivelEducacion,
+        r.tipoFormacion,
+        r.identificacion,
+        r.nombre,
+        r.correo,
+        r.celular,
+        r.departamento,
+        r.municipio,
+        r.estado,
+        formatShortDateCo(r.fechaCreacion),
+      ];
+      vals.forEach((val, cIdx) => {
+        const cell = row.getCell(cIdx + 1);
+        cell.value = val;
+        styleCell(cell, {
+          size: 9.5,
+          align: cIdx === 0 || cIdx === 1 || cIdx === 6 || cIdx === 12 || cIdx === 13 ? 'center' : 'left',
+        });
+      });
+      row.height = 20;
+    });
+    regSheet.views = [{ state: 'frozen', ySplit: 1 }];
+  } else if (postulados.length > 0) {
+    const postSheet = wb.addWorksheet('Postulados_Areas');
+    usedSheetNames.add('postulados_areas');
+    const postHeaders = [
+      'Etiquetas de fila',
+      'Suma de NÚMERO DE INSCRITOS',
+      'Participación (%)',
+      'Vacantes Relacionadas',
+      'Aspirantes en Banco',
+      'Origen',
+      'Archivo Origen',
+    ];
+    const postWidths = [34, 26, 18, 22, 20, 16, 28];
+    postWidths.forEach((w, i) => {
+      postSheet.getColumn(i + 1).width = w;
+    });
+    const pHeaderRow = postSheet.getRow(1);
+    pHeaderRow.height = 24;
+    postHeaders.forEach((h, i) => {
+      const cell = pHeaderRow.getCell(i + 1);
+      cell.value = h;
+      styleCell(cell, {
+        bold: true,
+        size: 10,
+        color: 'FFFFFFFF',
+        fill: 'FF0B479D',
+        align: 'center',
+      });
+    });
+
+    const totalInscritos = postulados.reduce((acc, p) => acc + p.numeroInscritos, 0);
+    postulados.forEach((p, idx) => {
+      const { matchedVacancies, matchedApplicants } = matchAreaToVacanciesAndApplicants(
+        p.etiqueta,
+        vacancies,
+        applicants
+      );
+      const pct = totalInscritos > 0 ? `${((p.numeroInscritos / totalInscritos) * 100).toFixed(1)}%` : '0.0%';
+      const row = postSheet.getRow(idx + 2);
+      const vals = [
+        p.etiqueta,
+        String(p.numeroInscritos),
+        pct,
+        String(matchedVacancies.length),
+        String(matchedApplicants.length),
+        p.origen === 'drive' ? 'Google Drive' : p.origen === 'excel' ? 'Excel manual' : 'Manual',
+        p.archivoOrigen || '',
+      ];
+      vals.forEach((val, cIdx) => {
+        const cell = row.getCell(cIdx + 1);
+        cell.value = val;
+        styleCell(cell, {
+          size: 9.5,
+          align: cIdx >= 1 && cIdx <= 4 ? 'center' : 'left',
+        });
+      });
+      row.height = 20;
+    });
+
+    const totalRow = postSheet.getRow(postulados.length + 2);
+    const totalVals = [
+      'Total general',
+      String(totalInscritos),
+      '100.0%',
+      String(vacancies.length),
+      String(applicants.length),
+      '',
+      '',
+    ];
+    totalVals.forEach((val, cIdx) => {
+      const cell = totalRow.getCell(cIdx + 1);
+      cell.value = val;
+      styleCell(cell, {
+        bold: true,
+        size: 10,
+        fill: 'FFEAF1FB',
+        align: cIdx >= 1 && cIdx <= 4 ? 'center' : 'left',
+      });
+    });
+    totalRow.height = 22;
+    postSheet.views = [{ state: 'frozen', ySplit: 1 }];
   }
 
   if (applicants.length === 0) {

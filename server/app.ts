@@ -6,6 +6,8 @@ import multer from 'multer';
 import JSZip from 'jszip';
 import * as XLSX from 'xlsx';
 import {
+  clearAllPostulados,
+  clearAllPostuladosRegistros,
   clearAllRecords,
   clearAllVacancies,
   clearFailedDocuments,
@@ -13,27 +15,39 @@ import {
   deleteApplicantRecords,
   deleteDocumentRecord,
   deleteFailedDocumentRecord,
+  deletePostuladoRecord,
   deleteVacancyRecord,
   getAllDocuments,
   getDocumentById,
   getDocumentFilePath,
   getFailedDocuments,
+  getPostulados,
+  getPostuladosMeta,
+  getPostuladosRegistros,
   getRequirementsProfile,
   getVacancies,
+  getVacanciesMeta,
   getVacancyLinks,
   linkApplicantToVacancy,
   saveDocumentRecord,
   saveFailedDocumentRecord,
+  savePostuladosMeta,
   saveRequirementsProfile,
+  saveSinglePostulado,
   saveSingleVacancy,
   unlinkApplicantFromVacancy,
   updateDocumentRecord,
+  upsertPostulados,
+  upsertPostuladosRegistros,
   upsertVacancies,
 } from './database.ts';
 import type {
   DocumentRecord,
   FailedDocumentReason,
   FailedDocumentRecord,
+  PostuladoAreaRecord,
+  PostuladoRegistro,
+  PostuladosSyncMeta,
   ReaderMode,
   RequirementsProfile,
   VacancyApplicantLink,
@@ -50,6 +64,10 @@ import {
   analyzeDocumentsChunkLocally,
 } from './localDocumentAnalyzer.ts';
 import { buildApplicantsWorkbookBuffer } from './excelExport.ts';
+import {
+  syncPublicPostuladosDriveFolder,
+  syncPublicVacanciesDriveFolder,
+} from './drivePublicSync.ts';
 
 function resolveReaderMode(_raw?: unknown): ReaderMode {
   return 'local_free';
@@ -376,8 +394,24 @@ async function extractZipRecursive(
 export function createApiApp(): express.Express {
   startCleanupTimerIfNode();
 
+  if (!IS_VERCEL) {
+    const initialMeta = getPostuladosMeta();
+    const needsInitialSync = getPostuladosRegistros().length === 0 || !initialMeta.driveFileHash;
+    void syncPublicPostuladosDriveFolder(needsInitialSync);
+
+    const initialVacMeta = getVacanciesMeta();
+    const needsInitialVacSync = getVacancies().length === 0 || !initialVacMeta.driveFileHash;
+    void syncPublicVacanciesDriveFolder(needsInitialVacSync);
+
+    const driveSyncTimer = setInterval(() => {
+      void syncPublicPostuladosDriveFolder(false);
+      void syncPublicVacanciesDriveFolder(false);
+    }, 2 * 60 * 1000);
+    driveSyncTimer.unref();
+  }
+
   const app = express();
-  app.use(express.json({ limit: '10mb' }));
+  app.use(express.json({ limit: '15mb' }));
 
   const upload = multer({
     storage: multer.memoryStorage(),
@@ -393,12 +427,38 @@ export function createApiApp(): express.Express {
     });
   });
 
-  app.get('/api/database', (_req, res) => {
+  app.get('/api/database', async (_req, res) => {
+    const preMeta = getPostuladosMeta();
+    const preVacMeta = getVacanciesMeta();
+    const needsPostuladosAwait = getPostuladosRegistros().length === 0 || !preMeta.driveFileHash;
+    const needsVacanciesAwait = getVacancies().length === 0 || !preVacMeta.driveFileHash;
+
+    const initialSyncTasks: Array<Promise<unknown>> = [];
+    if (needsPostuladosAwait) {
+      initialSyncTasks.push(syncPublicPostuladosDriveFolder(true));
+    } else if (!IS_VERCEL) {
+      void syncPublicPostuladosDriveFolder(false);
+    }
+
+    if (needsVacanciesAwait) {
+      initialSyncTasks.push(syncPublicVacanciesDriveFolder(true));
+    } else if (!IS_VERCEL) {
+      void syncPublicVacanciesDriveFolder(false);
+    }
+
+    if (initialSyncTasks.length > 0) {
+      await Promise.all(initialSyncTasks);
+    }
+
     const documents = getAllDocuments();
     const failedDocuments = getFailedDocuments();
     const requirementsProfile = getRequirementsProfile();
     const vacancies = getVacancies();
+    const vacanciesMeta = getVacanciesMeta();
     const vacancyLinks = getVacancyLinks();
+    const postulados = getPostulados();
+    const postuladosRegistros = getPostuladosRegistros();
+    const postuladosMeta = getPostuladosMeta();
     const applicants = consolidateApplicants(documents, requirementsProfile);
     const stats = {
       totalAspirantes: applicants.length,
@@ -414,7 +474,11 @@ export function createApiApp(): express.Express {
       documents,
       failedDocuments,
       vacancies,
+      vacanciesMeta,
       vacancyLinks,
+      postulados,
+      postuladosRegistros,
+      postuladosMeta,
       stats,
       requirementsProfile,
       runtime: IS_VERCEL ? 'vercel' : 'node',
@@ -431,8 +495,24 @@ export function createApiApp(): express.Express {
   app.post('/api/vacancies/bulk', (req, res) => {
     const body = (req.body || {}) as { vacancies?: VacancyRecord[]; replaceAll?: boolean };
     const list = Array.isArray(body.vacancies) ? body.vacancies : [];
-    const saved = upsertVacancies(list, Boolean(body.replaceAll));
-    res.json({ vacancies: saved, vacancyLinks: getVacancyLinks() });
+    const saved = upsertVacancies(list, Boolean(body.replaceAll), {
+      source: 'excel',
+      lastSyncAt: new Date().toISOString(),
+    });
+    res.json({
+      vacancies: saved,
+      vacancyLinks: getVacancyLinks(),
+      vacanciesMeta: getVacanciesMeta(),
+    });
+  });
+
+  app.post('/api/vacancies/sync', async (_req, res) => {
+    await syncPublicVacanciesDriveFolder(true);
+    res.json({
+      vacancies: getVacancies(),
+      vacancyLinks: getVacancyLinks(),
+      vacanciesMeta: getVacanciesMeta(),
+    });
   });
 
   app.post('/api/vacancies', (req, res) => {
@@ -442,7 +522,7 @@ export function createApiApp(): express.Express {
       return;
     }
     const saved = saveSingleVacancy(vacancy);
-    res.json({ vacancies: saved });
+    res.json({ vacancies: saved, vacanciesMeta: getVacanciesMeta() });
   });
 
   app.delete('/api/vacancies/:id', (req, res) => {
@@ -451,12 +531,22 @@ export function createApiApp(): express.Express {
       res.status(404).json({ error: 'Vacante no encontrada.' });
       return;
     }
-    res.json({ ok: true, vacancies: getVacancies(), vacancyLinks: getVacancyLinks() });
+    res.json({
+      ok: true,
+      vacancies: getVacancies(),
+      vacancyLinks: getVacancyLinks(),
+      vacanciesMeta: getVacanciesMeta(),
+    });
   });
 
   app.delete('/api/vacancies', (_req, res) => {
     clearAllVacancies();
-    res.json({ ok: true, vacancies: [], vacancyLinks: [] });
+    res.json({
+      ok: true,
+      vacancies: [],
+      vacancyLinks: [],
+      vacanciesMeta: getVacanciesMeta(),
+    });
   });
 
   app.post('/api/vacancy-links', (req, res) => {
@@ -484,6 +574,82 @@ export function createApiApp(): express.Express {
     }
     const links = unlinkApplicantFromVacancy(vacancyId, applicantId);
     res.json({ vacancyLinks: links });
+  });
+
+  app.post('/api/postulados/bulk', (req, res) => {
+    const body = (req.body || {}) as {
+      postulados?: PostuladoAreaRecord[];
+      replaceAll?: boolean;
+      meta?: Partial<PostuladosSyncMeta>;
+    };
+    const list = Array.isArray(body.postulados) ? body.postulados : [];
+    const saved = upsertPostulados(list, body.replaceAll !== false, body.meta);
+    res.json(saved);
+  });
+
+  app.post('/api/postulados', (req, res) => {
+    const item = req.body as PostuladoAreaRecord;
+    if (!item || !item.id || !item.etiqueta || typeof item.numeroInscritos !== 'number') {
+      res.status(400).json({ error: 'Datos de postulados incompletos.' });
+      return;
+    }
+    const postulados = saveSinglePostulado(item);
+    res.json({ postulados });
+  });
+
+  app.patch('/api/postulados/meta', (req, res) => {
+    const updates = (req.body || {}) as Partial<PostuladosSyncMeta>;
+    const postuladosMeta = savePostuladosMeta(updates);
+    res.json({ postuladosMeta });
+  });
+
+  app.delete('/api/postulados/:id', (req, res) => {
+    const ok = deletePostuladoRecord(req.params.id);
+    if (!ok) {
+      res.status(404).json({ error: 'Área de postulados no encontrada.' });
+      return;
+    }
+    res.json({ ok: true, postulados: getPostulados() });
+  });
+
+  app.post('/api/postulados/registros/bulk', (req, res) => {
+    const body = (req.body || {}) as {
+      registros?: PostuladoRegistro[];
+      replaceAll?: boolean;
+      meta?: Partial<PostuladosSyncMeta>;
+    };
+    const list = Array.isArray(body.registros) ? body.registros : [];
+    const saved = upsertPostuladosRegistros(list, body.replaceAll !== false, body.meta);
+    res.json(saved);
+  });
+
+  app.post('/api/postulados/sync', async (_req, res) => {
+    await syncPublicPostuladosDriveFolder(true);
+    res.json({
+      postulados: getPostulados(),
+      postuladosRegistros: getPostuladosRegistros(),
+      postuladosMeta: getPostuladosMeta(),
+    });
+  });
+
+  app.delete('/api/postulados/registros', (_req, res) => {
+    clearAllPostuladosRegistros();
+    res.json({
+      ok: true,
+      postulados: [],
+      postuladosRegistros: [],
+      postuladosMeta: getPostuladosMeta(),
+    });
+  });
+
+  app.delete('/api/postulados', (_req, res) => {
+    clearAllPostulados();
+    res.json({
+      ok: true,
+      postulados: [],
+      postuladosRegistros: [],
+      postuladosMeta: getPostuladosMeta(),
+    });
   });
 
   // Unpack a .zip archive recursively and stage ALL PDFs & images on disk
@@ -1257,6 +1423,8 @@ export function createApiApp(): express.Express {
     requirementsProfile: RequirementsProfile,
     vacancies: VacancyRecord[],
     vacancyLinks: VacancyApplicantLink[],
+    postulados: PostuladoAreaRecord[],
+    postuladosRegistros: PostuladoRegistro[],
     res: express.Response
   ): Promise<void> {
     const applicants = consolidateApplicants(documents, requirementsProfile);
@@ -1266,7 +1434,9 @@ export function createApiApp(): express.Express {
       requirementsProfile,
       failedDocuments,
       vacancies,
-      vacancyLinks
+      vacancyLinks,
+      postulados,
+      postuladosRegistros
     );
 
     res.setHeader(
@@ -1288,6 +1458,8 @@ export function createApiApp(): express.Express {
         getRequirementsProfile(),
         getVacancies(),
         getVacancyLinks(),
+        getPostulados(),
+        getPostuladosRegistros(),
         res
       );
     } catch (err: unknown) {
@@ -1304,6 +1476,8 @@ export function createApiApp(): express.Express {
         requirementsProfile?: RequirementsProfile;
         vacancies?: VacancyRecord[];
         vacancyLinks?: VacancyApplicantLink[];
+        postulados?: PostuladoAreaRecord[];
+        postuladosRegistros?: PostuladoRegistro[];
       };
       const documents = Array.isArray(body.documents) ? body.documents : getAllDocuments();
       const failedDocuments = Array.isArray(body.failedDocuments)
@@ -1312,6 +1486,10 @@ export function createApiApp(): express.Express {
       const requirementsProfile = body.requirementsProfile ?? getRequirementsProfile();
       const vacancies = Array.isArray(body.vacancies) ? body.vacancies : getVacancies();
       const vacancyLinks = Array.isArray(body.vacancyLinks) ? body.vacancyLinks : getVacancyLinks();
+      const postulados = Array.isArray(body.postulados) ? body.postulados : getPostulados();
+      const postuladosRegistros = Array.isArray(body.postuladosRegistros)
+        ? body.postuladosRegistros
+        : getPostuladosRegistros();
 
       await handleXlsxExport(
         documents,
@@ -1319,6 +1497,8 @@ export function createApiApp(): express.Express {
         requirementsProfile,
         vacancies,
         vacancyLinks,
+        postulados,
+        postuladosRegistros,
         res
       );
     } catch (err: unknown) {

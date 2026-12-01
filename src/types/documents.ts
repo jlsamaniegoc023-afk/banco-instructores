@@ -138,18 +138,33 @@ export interface VacancyRecord {
   codigo: string;
   titulo: string;
   programa: string;
+  competencia?: string;
+  divulgacion?: string;
   educacion: string;
   experiencia: string;
   estado: VacancyStatus;
   tipoFormacion: string;
+  modalidadContratacion?: string;
+  municipioCobertura?: string;
+  departamentoCobertura?: string;
   fechaPublicacion: string;
   instructoresRequeridos: number;
   numeroInscritos: number;
   perfilesCumplenExcel: number;
   tipoNecesidad: string;
-  origen: 'excel' | 'manual';
+  origen: 'drive' | 'excel' | 'manual';
   archivoOrigen?: string;
   fechaCarga: string;
+}
+
+export interface VacanciesSyncMeta {
+  driveFolderId: string;
+  driveFileId?: string;
+  driveFileName?: string;
+  driveFileHash?: string;
+  lastSyncAt?: string;
+  source: 'drive' | 'excel' | 'manual';
+  totalVacancies?: number;
 }
 
 export interface VacancyApplicantLink {
@@ -158,4 +173,77 @@ export interface VacancyApplicantLink {
   fechaVinculacion: string;
   nota?: string;
 }
+
+export interface PostuladoDetalleItem {
+  idInscripcion: string;
+  codigoContratacion: string;
+  programa: string;
+  competenciaLaboral?: string;
+  nombre: string;
+  identificacion: string;
+  correo?: string;
+  celular?: string;
+  municipio?: string;
+  estado?: string;
+}
+
+export interface PostuladoRegistro {
+  id: string;
+  idInscripcion: string;
+  regional: string;
+  identCentro: string;
+  centroFormacion: string;
+  dependencia?: string;
+  codigoContratacion: string;
+  codigoPrograma: string;
+  programa: string;
+  codigoCompetencia: string;
+  competenciaLaboral: string;
+  perfil: string;
+  tipoFormacion: string;
+  nivelEducacion: string;
+  cantidadInstructores: number;
+  fechaCreacion: string;
+  tipoIdentificacion: string;
+  identificacion: string;
+  nombre: string;
+  correo: string;
+  celular: string;
+  celularAlterno?: string;
+  departamento: string;
+  municipio: string;
+  estado: string;
+  fechaEstado: string;
+  link?: string;
+  origen: 'drive' | 'excel' | 'manual';
+  archivoOrigen?: string;
+  fechaSincronizacion: string;
+}
+
+export interface PostuladoAreaRecord {
+  id: string;
+  etiqueta: string;
+  numeroInscritos: number;
+  origen: 'drive' | 'excel' | 'manual';
+  archivoOrigen?: string;
+  driveFileId?: string;
+  driveModifiedTime?: string;
+  fechaActualizacion: string;
+  detalles?: PostuladoDetalleItem[];
+}
+
+export interface PostuladosSyncMeta {
+  driveFolderUrl: string;
+  driveFolderId: string;
+  driveFileId?: string;
+  driveFileName?: string;
+  driveFileHash?: string;
+  driveModifiedTime?: string;
+  lastSyncAt?: string;
+  autoSyncEnabled: boolean;
+  syncIntervalSeconds: number;
+  source: 'drive' | 'excel' | 'manual';
+  totalGeneralExcel?: number;
+}
+
 
