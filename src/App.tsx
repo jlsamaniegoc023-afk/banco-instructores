@@ -587,10 +587,8 @@ export default function App() {
         runtime?: AppRuntime;
       }>('/api/database');
 
-      if (!serverData || serverData.runtime === 'vercel') {
-        const detectedRuntime: AppRuntime = serverData?.runtime === 'vercel' ? 'vercel' : runtimeRef.current;
-        runtimeRef.current = detectedRuntime;
-        setRuntime(detectedRuntime);
+      if (!serverData) {
+        runtimeRef.current = runtimeRef.current;
         localVacanciesRef.current = localSnapshot.vacancies;
         localVacanciesMetaRef.current = localSnapshot.vacanciesMeta;
         localVacancyLinksRef.current = localSnapshot.vacancyLinks;
@@ -609,6 +607,106 @@ export default function App() {
           localSnapshot.requirementsProfile,
           localSnapshot.pendingSyncIds
         );
+        return;
+      }
+
+      if (serverData.runtime === 'vercel') {
+        runtimeRef.current = 'vercel';
+        setRuntime('vercel');
+
+        const serverVacancies = Array.isArray(serverData.vacancies) ? serverData.vacancies : [];
+        const localManualVacancies = localSnapshot.vacancies.filter((v) => v.origen === 'manual');
+        const mergedVacancies =
+          serverVacancies.length > 0
+            ? [
+                ...serverVacancies,
+                ...localManualVacancies.filter(
+                  (m) =>
+                    !serverVacancies.some(
+                      (sv) => sv.id === m.id || normalizeKey(sv.codigo) === normalizeKey(m.codigo)
+                    )
+                ),
+              ]
+            : localSnapshot.vacancies;
+        const mergedVacanciesMeta =
+          serverVacancies.length > 0 && serverData.vacanciesMeta
+            ? { ...DEFAULT_VACANCIES_SYNC_META, ...serverData.vacanciesMeta }
+            : localSnapshot.vacanciesMeta;
+
+        const serverRegistros = Array.isArray(serverData.postuladosRegistros)
+          ? serverData.postuladosRegistros
+          : [];
+        const mergedRegistros =
+          serverRegistros.length > 0 ? serverRegistros : localSnapshot.postuladosRegistros;
+        const mergedPostulados =
+          Array.isArray(serverData.postulados) && serverData.postulados.length > 0
+            ? serverData.postulados
+            : localSnapshot.postulados;
+        const mergedPostuladosMeta =
+          serverRegistros.length > 0 && serverData.postuladosMeta
+            ? { ...DEFAULT_POSTULADOS_SYNC_META, ...serverData.postuladosMeta }
+            : localSnapshot.postuladosMeta;
+
+        localVacanciesRef.current = mergedVacancies;
+        localVacanciesMetaRef.current = mergedVacanciesMeta;
+        localVacancyLinksRef.current = localSnapshot.vacancyLinks;
+        localPostuladosRef.current = mergedPostulados;
+        localPostuladosRegistrosRef.current = mergedRegistros;
+        localPostuladosMetaRef.current = mergedPostuladosMeta;
+        setVacancies(mergedVacancies);
+        setVacanciesMeta(mergedVacanciesMeta);
+        setVacancyLinks(localSnapshot.vacancyLinks);
+        setPostulados(mergedPostulados);
+        setPostuladosRegistros(mergedRegistros);
+        setPostuladosMeta(mergedPostuladosMeta);
+
+        applyClientState(
+          localSnapshot.documents,
+          localSnapshot.failedDocuments,
+          localSnapshot.requirementsProfile,
+          localSnapshot.pendingSyncIds
+        );
+
+        if (serverRegistros.length === 0) {
+          void safeFetchJson<{
+            postulados?: PostuladoAreaRecord[];
+            postuladosRegistros?: PostuladoRegistro[];
+            postuladosMeta?: PostuladosSyncMeta;
+          }>('/api/postulados/sync', { method: 'POST' }).then((syncRes) => {
+            if (syncRes?.postuladosRegistros && syncRes.postuladosRegistros.length > 0) {
+              applyPostuladosState(
+                syncRes.postulados ?? localPostuladosRef.current,
+                syncRes.postuladosMeta
+                  ? { ...DEFAULT_POSTULADOS_SYNC_META, ...syncRes.postuladosMeta }
+                  : localPostuladosMetaRef.current,
+                syncRes.postuladosRegistros
+              );
+            }
+          });
+        }
+        if (serverVacancies.length === 0) {
+          void safeFetchJson<{
+            vacancies?: VacancyRecord[];
+            vacanciesMeta?: VacanciesSyncMeta;
+          }>('/api/vacancies/sync', { method: 'POST' }).then((vacRes) => {
+            if (vacRes?.vacancies && vacRes.vacancies.length > 0) {
+              const manualLeft = localVacanciesRef.current.filter(
+                (m) =>
+                  m.origen === 'manual' &&
+                  !vacRes.vacancies!.some(
+                    (sv) => sv.id === m.id || normalizeKey(sv.codigo) === normalizeKey(m.codigo)
+                  )
+              );
+              applyVacancyState(
+                [...vacRes.vacancies, ...manualLeft],
+                localVacancyLinksRef.current,
+                vacRes.vacanciesMeta
+                  ? { ...DEFAULT_VACANCIES_SYNC_META, ...vacRes.vacanciesMeta }
+                  : localVacanciesMetaRef.current
+              );
+            }
+          });
+        }
         return;
       }
 
@@ -666,7 +764,7 @@ export default function App() {
     } finally {
       setIsLoadingDb(false);
     }
-  }, [applyClientState, syncRecordToNodeBackend]);
+  }, [applyClientState, applyPostuladosState, applyVacancyState, syncRecordToNodeBackend]);
 
   useEffect(() => {
     prewarmBrowserOcr();
@@ -674,10 +772,10 @@ export default function App() {
   }, [refreshDatabase]);
 
   useEffect(() => {
-    if ((section === 'postulados' || section === 'vacancies') && runtime === 'node') {
+    if (section === 'postulados' || section === 'vacancies') {
       void refreshDatabase();
     }
-  }, [section, runtime, refreshDatabase]);
+  }, [section, refreshDatabase]);
 
   // Lazily hydrate preview ObjectURL from IndexedDB when opening a locally analyzed document
   useEffect(() => {
@@ -1220,20 +1318,35 @@ export default function App() {
   };
 
   const handleRefreshVacanciesSync = useCallback(async () => {
-    if (runtimeRef.current === 'node') {
-      const res = await safeFetchJson<{
-        vacancies?: VacancyRecord[];
-        vacancyLinks?: VacancyApplicantLink[];
-        vacanciesMeta?: VacanciesSyncMeta;
-      }>('/api/vacancies/sync', { method: 'POST' });
-      if (res?.vacancies) {
-        applyVacancyState(
-          res.vacancies,
-          res.vacancyLinks ?? localVacancyLinksRef.current,
-          res.vacanciesMeta
-        );
-        return;
-      }
+    const res = await safeFetchJson<{
+      vacancies?: VacancyRecord[];
+      vacancyLinks?: VacancyApplicantLink[];
+      vacanciesMeta?: VacanciesSyncMeta;
+    }>('/api/vacancies/sync', { method: 'POST' });
+    if (res?.vacancies && res.vacancies.length > 0) {
+      const nextVacancies =
+        runtimeRef.current === 'vercel'
+          ? [
+              ...res.vacancies,
+              ...localVacanciesRef.current.filter(
+                (m) =>
+                  m.origen === 'manual' &&
+                  !res.vacancies!.some(
+                    (sv) => sv.id === m.id || normalizeKey(sv.codigo) === normalizeKey(m.codigo)
+                  )
+              ),
+            ]
+          : res.vacancies;
+      applyVacancyState(
+        nextVacancies,
+        res.vacancyLinks && res.vacancyLinks.length > 0
+          ? res.vacancyLinks
+          : localVacancyLinksRef.current,
+        res.vacanciesMeta
+          ? { ...DEFAULT_VACANCIES_SYNC_META, ...res.vacanciesMeta }
+          : localVacanciesMetaRef.current
+      );
+      return;
     }
     await refreshDatabase();
   }, [applyVacancyState, refreshDatabase]);
@@ -1400,20 +1513,20 @@ export default function App() {
   );
 
   const handleRefreshPostuladosSync = useCallback(async () => {
-    if (runtimeRef.current === 'node') {
-      const res = await safeFetchJson<{
-        postulados?: PostuladoAreaRecord[];
-        postuladosRegistros?: PostuladoRegistro[];
-        postuladosMeta?: PostuladosSyncMeta;
-      }>('/api/postulados/sync', { method: 'POST' });
-      if (res?.postuladosRegistros) {
-        applyPostuladosState(
-          res.postulados ?? localPostuladosRef.current,
-          res.postuladosMeta ?? localPostuladosMetaRef.current,
-          res.postuladosRegistros
-        );
-        return;
-      }
+    const res = await safeFetchJson<{
+      postulados?: PostuladoAreaRecord[];
+      postuladosRegistros?: PostuladoRegistro[];
+      postuladosMeta?: PostuladosSyncMeta;
+    }>('/api/postulados/sync', { method: 'POST' });
+    if (res?.postuladosRegistros && res.postuladosRegistros.length > 0) {
+      applyPostuladosState(
+        res.postulados ?? localPostuladosRef.current,
+        res.postuladosMeta
+          ? { ...DEFAULT_POSTULADOS_SYNC_META, ...res.postuladosMeta }
+          : localPostuladosMetaRef.current,
+        res.postuladosRegistros
+      );
+      return;
     }
     await refreshDatabase();
   }, [applyPostuladosState, refreshDatabase]);

@@ -9,8 +9,8 @@ import type {
 import { extractCoreId, normalizeKey } from './applicantConsolidation.ts';
 
 export const DEFAULT_POSTULADOS_DRIVE_URL =
-  'https://drive.google.com/drive/folders/1BO6I9X3jYVpXASOXidwk6ETpaUVCVEEL?usp=sharing';
-export const DEFAULT_POSTULADOS_DRIVE_FOLDER_ID = '1BO6I9X3jYVpXASOXidwk6ETpaUVCVEEL';
+  'https://drive.google.com/drive/folders/1cZbGmPKkwsNchBNuEhU-3biDnK5lD79_?usp=sharing';
+export const DEFAULT_POSTULADOS_DRIVE_FOLDER_ID = '1cZbGmPKkwsNchBNuEhU-3biDnK5lD79_';
 
 export const DEFAULT_POSTULADOS_SYNC_META: PostuladosSyncMeta = {
   driveFolderUrl: DEFAULT_POSTULADOS_DRIVE_URL,

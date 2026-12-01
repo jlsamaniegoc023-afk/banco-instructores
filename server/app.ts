@@ -59,15 +59,13 @@ import {
   type BatchInputItem,
   GeminiApiError,
 } from './geminiAnalyzer.ts';
-import {
-  analyzeDocumentLocally,
-  analyzeDocumentsChunkLocally,
-} from './localDocumentAnalyzer.ts';
 import { buildApplicantsWorkbookBuffer } from './excelExport.ts';
 import {
   syncPublicPostuladosDriveFolder,
   syncPublicVacanciesDriveFolder,
 } from './drivePublicSync.ts';
+import { DEFAULT_POSTULADOS_DRIVE_FOLDER_ID } from '../src/utils/postuladosUtils.ts';
+import { DEFAULT_VACANCIES_DRIVE_FOLDER_ID } from '../src/utils/vacancyUtils.ts';
 
 function resolveReaderMode(_raw?: unknown): ReaderMode {
   return 'local_free';
@@ -83,6 +81,7 @@ async function analyzeChunkWithMode(
   mode: ReaderMode
 ): Promise<{ results: Array<{ itemId: string; record: DocumentRecord }>; usedLocalFallback: boolean }> {
   if (mode === 'local_free') {
+    const { analyzeDocumentsChunkLocally } = await import('./localDocumentAnalyzer.ts');
     return {
       results: await analyzeDocumentsChunkLocally(inputs),
       usedLocalFallback: false,
@@ -95,6 +94,7 @@ async function analyzeChunkWithMode(
     };
   } catch (err) {
     if (mode === 'hybrid' && isQuotaOrKeyFallbackError(err)) {
+      const { analyzeDocumentsChunkLocally } = await import('./localDocumentAnalyzer.ts');
       return {
         results: await analyzeDocumentsChunkLocally(inputs),
         usedLocalFallback: true,
@@ -109,6 +109,7 @@ async function analyzeSingleWithMode(
   mode: ReaderMode
 ): Promise<{ record: DocumentRecord; usedLocalFallback: boolean }> {
   if (mode === 'local_free') {
+    const { analyzeDocumentLocally } = await import('./localDocumentAnalyzer.ts');
     return {
       record: await analyzeDocumentLocally(input),
       usedLocalFallback: false,
@@ -121,6 +122,7 @@ async function analyzeSingleWithMode(
     };
   } catch (err) {
     if (mode === 'hybrid' && isQuotaOrKeyFallbackError(err)) {
+      const { analyzeDocumentLocally } = await import('./localDocumentAnalyzer.ts');
       return {
         record: await analyzeDocumentLocally(input),
         usedLocalFallback: true,
@@ -396,11 +398,17 @@ export function createApiApp(): express.Express {
 
   if (!IS_VERCEL) {
     const initialMeta = getPostuladosMeta();
-    const needsInitialSync = getPostuladosRegistros().length === 0 || !initialMeta.driveFileHash;
+    const needsInitialSync =
+      getPostuladosRegistros().length === 0 ||
+      !initialMeta.driveFileHash ||
+      initialMeta.driveFolderId !== DEFAULT_POSTULADOS_DRIVE_FOLDER_ID;
     void syncPublicPostuladosDriveFolder(needsInitialSync);
 
     const initialVacMeta = getVacanciesMeta();
-    const needsInitialVacSync = getVacancies().length === 0 || !initialVacMeta.driveFileHash;
+    const needsInitialVacSync =
+      getVacancies().length === 0 ||
+      !initialVacMeta.driveFileHash ||
+      initialVacMeta.driveFolderId !== DEFAULT_VACANCIES_DRIVE_FOLDER_ID;
     void syncPublicVacanciesDriveFolder(needsInitialVacSync);
 
     const driveSyncTimer = setInterval(() => {
@@ -430,8 +438,14 @@ export function createApiApp(): express.Express {
   app.get('/api/database', async (_req, res) => {
     const preMeta = getPostuladosMeta();
     const preVacMeta = getVacanciesMeta();
-    const needsPostuladosAwait = getPostuladosRegistros().length === 0 || !preMeta.driveFileHash;
-    const needsVacanciesAwait = getVacancies().length === 0 || !preVacMeta.driveFileHash;
+    const needsPostuladosAwait =
+      getPostuladosRegistros().length === 0 ||
+      !preMeta.driveFileHash ||
+      preMeta.driveFolderId !== DEFAULT_POSTULADOS_DRIVE_FOLDER_ID;
+    const needsVacanciesAwait =
+      getVacancies().length === 0 ||
+      !preVacMeta.driveFileHash ||
+      preVacMeta.driveFolderId !== DEFAULT_VACANCIES_DRIVE_FOLDER_ID;
 
     const initialSyncTasks: Array<Promise<unknown>> = [];
     if (needsPostuladosAwait) {

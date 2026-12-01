@@ -3,11 +3,27 @@
   "buildCommand": "npm run build",
   "outputDirectory": "dist",
   "functions": {
+    "api/drive-sync.ts": {
+      "maxDuration": 60,
+      "includeFiles": "server/driveFallbackSeed.json"
+    },
     "api/index.ts": {
       "maxDuration": 60
     }
   },
   "rewrites": [
+    {
+      "source": "/api/database",
+      "destination": "/api/drive-sync?action=database"
+    },
+    {
+      "source": "/api/postulados/sync",
+      "destination": "/api/drive-sync?action=postulados-sync"
+    },
+    {
+      "source": "/api/vacancies/sync",
+      "destination": "/api/drive-sync?action=vacancies-sync"
+    },
     {
       "source": "/api/(.*)",
       "destination": "/api/index"

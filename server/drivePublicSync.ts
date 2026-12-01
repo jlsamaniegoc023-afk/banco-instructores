@@ -1,4 +1,14 @@
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import type {
+  PostuladoAreaRecord,
+  PostuladoRegistro,
+  PostuladosSyncMeta,
+  VacanciesSyncMeta,
+  VacancyRecord,
+} from '../src/types/documents.ts';
 import {
   buildProgramSummaryFromRegistros,
   DEFAULT_POSTULADOS_DRIVE_FOLDER_ID,
@@ -21,6 +31,7 @@ import {
 } from './database.ts';
 
 const VALID_DRIVE_ID_RE = /^[a-zA-Z0-9_-]{15,80}$/;
+const SAFE_CONFIRM_TOKEN_RE = /^[a-zA-Z0-9_-]{1,80}$/;
 const MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 15000;
 const MIN_CHECK_INTERVAL_MS = 45 * 1000;
@@ -28,6 +39,14 @@ const MIN_CHECK_INTERVAL_MS = 45 * 1000;
 interface DiscoveredDriveSpreadsheet {
   id: string;
   name: string;
+}
+
+interface DriveFallbackSeedPayload {
+  postuladosRegistros?: PostuladoRegistro[];
+  postulados?: PostuladoAreaRecord[];
+  postuladosMeta?: Partial<PostuladosSyncMeta>;
+  vacancies?: VacancyRecord[];
+  vacanciesMeta?: Partial<VacanciesSyncMeta>;
 }
 
 let inFlightPostuladosSync: Promise<void> | null = null;
@@ -38,6 +57,16 @@ let lastVacanciesCheckedEpochMs = 0;
 
 function isValidDriveId(id: string): boolean {
   return VALID_DRIVE_ID_RE.test(id);
+}
+
+function isAllowedGoogleHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return (
+    h === 'drive.google.com' ||
+    h === 'docs.google.com' ||
+    h === 'drive.usercontent.google.com' ||
+    h.endsWith('.googleusercontent.com')
+  );
 }
 
 function decodeHtmlEntities(input: string): string {
@@ -62,6 +91,74 @@ function looksLikeSpreadsheetBytes(buf: Buffer): boolean {
     return false;
   }
   return head.includes(',') || head.includes(';');
+}
+
+function resolveDriveFallbackSeedPath(): string | null {
+  const candidates = [path.join(process.cwd(), 'server', 'driveFallbackSeed.json')];
+  try {
+    const thisDir = path.dirname(fileURLToPath(import.meta.url));
+    candidates.push(path.resolve(thisDir, 'driveFallbackSeed.json'));
+  } catch {
+    // ignore
+  }
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+function readDriveFallbackSeed(): DriveFallbackSeedPayload | null {
+  try {
+    const seedPath = resolveDriveFallbackSeedPath();
+    if (!seedPath) return null;
+    const raw = fs.readFileSync(seedPath, 'utf-8');
+    return JSON.parse(raw) as DriveFallbackSeedPayload;
+  } catch {
+    return null;
+  }
+}
+
+function loadPostuladosSeedFallbackIfEmpty(): boolean {
+  if (getPostuladosRegistros().length > 0) return false;
+  const seed = readDriveFallbackSeed();
+  if (!seed || !Array.isArray(seed.postuladosRegistros) || seed.postuladosRegistros.length === 0) {
+    return false;
+  }
+  const programSummary =
+    Array.isArray(seed.postulados) && seed.postulados.length > 0
+      ? seed.postulados
+      : buildProgramSummaryFromRegistros(seed.postuladosRegistros);
+
+  upsertPostuladosRegistros(
+    seed.postuladosRegistros,
+    true,
+    {
+      ...(seed.postuladosMeta ?? {}),
+      driveFolderUrl: DEFAULT_POSTULADOS_DRIVE_URL,
+      driveFolderId: DEFAULT_POSTULADOS_DRIVE_FOLDER_ID,
+      driveFileHash: undefined,
+      autoSyncEnabled: true,
+      source: 'drive',
+      totalGeneralExcel: seed.postuladosRegistros.length,
+    },
+    programSummary
+  );
+  return true;
+}
+
+function loadVacanciesSeedFallbackIfEmpty(): boolean {
+  if (getVacancies().length > 0) return false;
+  const seed = readDriveFallbackSeed();
+  if (!seed || !Array.isArray(seed.vacancies) || seed.vacancies.length === 0) {
+    return false;
+  }
+  syncDriveVacanciesWithManual(seed.vacancies, {
+    ...(seed.vacanciesMeta ?? {}),
+    driveFolderId: DEFAULT_VACANCIES_DRIVE_FOLDER_ID,
+    driveFileHash: undefined,
+    source: 'drive',
+  });
+  return true;
 }
 
 async function listPublicDriveFolderSpreadsheets(
@@ -111,6 +208,22 @@ async function listPublicDriveFolderSpreadsheets(
     }
   }
 
+  // Secondary fallback scan on Drive embedded metadata if card attributes differ
+  if (byId.size === 0) {
+    const normalizedHtml = decodeHtmlEntities(html.replace(/\\x22|\\u0022/g, '"').replace(/\\x27/g, "'"));
+    const scriptPairRe =
+      /"([a-zA-Z0-9_-]{20,80})"[\s\S]{0,220}?"([A-Za-z0-9ÁÉÍÓÚÜÑáéíóúüñ._() -]+\.(?:xlsx|xls|xlsm|csv))"/gi;
+    let scriptMatch: RegExpExecArray | null;
+    while ((scriptMatch = scriptPairRe.exec(normalizedHtml)) !== null) {
+      const fileId = scriptMatch[1];
+      const fileName = scriptMatch[2].trim();
+      if (!isValidDriveId(fileId) || fileId === folderId) continue;
+      if (!byId.has(fileId)) {
+        byId.set(fileId, fileName);
+      }
+    }
+  }
+
   const items = Array.from(byId.entries()).map(([id, name]) => ({ id, name }));
   items.sort((a, b) => b.name.localeCompare(a.name, 'es', { numeric: true, sensitivity: 'base' }));
   return items;
@@ -118,10 +231,7 @@ async function listPublicDriveFolderSpreadsheets(
 
 async function fetchValidatedGoogleDownload(url: string): Promise<Buffer> {
   const parsedUrl = new URL(url);
-  if (
-    parsedUrl.protocol !== 'https:' ||
-    (parsedUrl.hostname !== 'drive.google.com' && parsedUrl.hostname !== 'docs.google.com')
-  ) {
+  if (parsedUrl.protocol !== 'https:' || !isAllowedGoogleHost(parsedUrl.hostname)) {
     throw new Error('Host de descarga no permitido.');
   }
 
@@ -132,6 +242,13 @@ async function fetchValidatedGoogleDownload(url: string): Promise<Buffer> {
     },
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
+
+  if (res.url) {
+    const finalUrl = new URL(res.url);
+    if (finalUrl.protocol !== 'https:' || !isAllowedGoogleHost(finalUrl.hostname)) {
+      throw new Error('Destino de redirección no permitido.');
+    }
+  }
 
   if (!res.ok) {
     throw new Error(`Error descargando archivo público (${res.status}).`);
@@ -150,6 +267,25 @@ async function fetchValidatedGoogleDownload(url: string): Promise<Buffer> {
   return Buffer.from(arrBuf);
 }
 
+function extractDriveConfirmDownloadUrl(htmlBuf: Buffer, fileId: string): string | null {
+  const html = htmlBuf.subarray(0, Math.min(htmlBuf.length, 32768)).toString('utf8');
+  if (!html.includes('<html') && !html.includes('<!DOCTYPE')) return null;
+
+  const confirmMatch = html.match(/name="confirm"\s+value="([^"]+)"/i) || html.match(/confirm=([a-zA-Z0-9_-]+)/i);
+  const uuidMatch = html.match(/name="uuid"\s+value="([^"]+)"/i);
+
+  const confirmToken = confirmMatch?.[1];
+  if (confirmToken && SAFE_CONFIRM_TOKEN_RE.test(confirmToken)) {
+    let target = `https://drive.usercontent.google.com/download?id=${encodeURIComponent(fileId)}&export=download&confirm=${encodeURIComponent(confirmToken)}`;
+    if (uuidMatch?.[1] && SAFE_CONFIRM_TOKEN_RE.test(uuidMatch[1])) {
+      target += `&uuid=${encodeURIComponent(uuidMatch[1])}`;
+    }
+    return target;
+  }
+
+  return null;
+}
+
 async function downloadPublicSpreadsheetBuffer(fileId: string): Promise<Buffer> {
   if (!isValidDriveId(fileId)) {
     throw new Error('Identificador de archivo de Drive no válido.');
@@ -159,6 +295,24 @@ async function downloadPublicSpreadsheetBuffer(fileId: string): Promise<Buffer> 
   const directBuf = await fetchValidatedGoogleDownload(directUrl);
   if (looksLikeSpreadsheetBytes(directBuf)) {
     return directBuf;
+  }
+
+  const confirmedUrl = extractDriveConfirmDownloadUrl(directBuf, fileId);
+  if (confirmedUrl) {
+    const confirmedBuf = await fetchValidatedGoogleDownload(confirmedUrl);
+    if (looksLikeSpreadsheetBytes(confirmedBuf)) {
+      return confirmedBuf;
+    }
+  }
+
+  const userContentUrl = `https://drive.usercontent.google.com/download?id=${encodeURIComponent(fileId)}&export=download&confirm=t`;
+  try {
+    const userContentBuf = await fetchValidatedGoogleDownload(userContentUrl);
+    if (looksLikeSpreadsheetBytes(userContentBuf)) {
+      return userContentBuf;
+    }
+  } catch {
+    // Fall through to Google Sheets export URL
   }
 
   const sheetsExportUrl = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(fileId)}/export?format=xlsx`;
@@ -175,9 +329,14 @@ export async function syncPublicPostuladosDriveFolder(force = false): Promise<{
   totalInscritos: number;
 }> {
   const nowMs = Date.now();
+  const folderId = DEFAULT_POSTULADOS_DRIVE_FOLDER_ID;
   const currentRegistros = getPostuladosRegistros();
+  const currentMeta = getPostuladosMeta();
+  const folderChanged = currentMeta.driveFolderId !== folderId;
+
   if (
     !force &&
+    !folderChanged &&
     currentRegistros.length > 0 &&
     nowMs - lastPostuladosCheckedEpochMs < MIN_CHECK_INTERVAL_MS
   ) {
@@ -198,9 +357,13 @@ export async function syncPublicPostuladosDriveFolder(force = false): Promise<{
   let updated = false;
   inFlightPostuladosSync = (async () => {
     try {
-      const folderId = DEFAULT_POSTULADOS_DRIVE_FOLDER_ID;
       const files = await listPublicDriveFolderSpreadsheets(folderId);
-      if (files.length === 0) return;
+      if (files.length === 0) {
+        if (loadPostuladosSeedFallbackIfEmpty()) {
+          updated = true;
+        }
+        return;
+      }
 
       const target = files[0];
       const buffer = await downloadPublicSpreadsheetBuffer(target.id);
@@ -211,6 +374,7 @@ export async function syncPublicPostuladosDriveFolder(force = false): Promise<{
 
       if (
         !force &&
+        existingMeta.driveFolderId === folderId &&
         existingList.length > 0 &&
         existingMeta.driveFileId === target.id &&
         existingMeta.driveFileHash === fileHash
@@ -248,7 +412,9 @@ export async function syncPublicPostuladosDriveFolder(force = false): Promise<{
       );
       updated = true;
     } catch {
-      // Never block or break the app on transient network failures
+      if (loadPostuladosSeedFallbackIfEmpty()) {
+        updated = true;
+      }
     } finally {
       lastPostuladosCheckedEpochMs = Date.now();
     }
@@ -271,9 +437,14 @@ export async function syncPublicVacanciesDriveFolder(force = false): Promise<{
   totalVacancies: number;
 }> {
   const nowMs = Date.now();
+  const folderId = DEFAULT_VACANCIES_DRIVE_FOLDER_ID;
   const currentVacancies = getVacancies();
+  const currentMeta = getVacanciesMeta();
+  const folderChanged = currentMeta.driveFolderId !== folderId;
+
   if (
     !force &&
+    !folderChanged &&
     currentVacancies.length > 0 &&
     nowMs - lastVacanciesCheckedEpochMs < MIN_CHECK_INTERVAL_MS
   ) {
@@ -294,9 +465,13 @@ export async function syncPublicVacanciesDriveFolder(force = false): Promise<{
   let updated = false;
   inFlightVacanciesSync = (async () => {
     try {
-      const folderId = DEFAULT_VACANCIES_DRIVE_FOLDER_ID;
       const files = await listPublicDriveFolderSpreadsheets(folderId);
-      if (files.length === 0) return;
+      if (files.length === 0) {
+        if (loadVacanciesSeedFallbackIfEmpty()) {
+          updated = true;
+        }
+        return;
+      }
 
       const target = files[0];
       const buffer = await downloadPublicSpreadsheetBuffer(target.id);
@@ -307,6 +482,7 @@ export async function syncPublicVacanciesDriveFolder(force = false): Promise<{
 
       if (
         !force &&
+        existingMeta.driveFolderId === folderId &&
         existingList.length > 0 &&
         existingMeta.driveFileId === target.id &&
         existingMeta.driveFileHash === fileHash
@@ -320,7 +496,12 @@ export async function syncPublicVacanciesDriveFolder(force = false): Promise<{
 
       const arrayBuffer = Uint8Array.from(buffer).buffer;
       const parsed = parseVacanciesFromExcelBuffer(arrayBuffer, target.name, 'drive');
-      if (parsed.vacancies.length === 0) return;
+      if (parsed.vacancies.length === 0) {
+        if (loadVacanciesSeedFallbackIfEmpty()) {
+          updated = true;
+        }
+        return;
+      }
 
       syncDriveVacanciesWithManual(parsed.vacancies, {
         driveFolderId: folderId,
@@ -332,7 +513,9 @@ export async function syncPublicVacanciesDriveFolder(force = false): Promise<{
       });
       updated = true;
     } catch {
-      // Never block or break the app on transient network failures
+      if (loadVacanciesSeedFallbackIfEmpty()) {
+        updated = true;
+      }
     } finally {
       lastVacanciesCheckedEpochMs = Date.now();
     }
